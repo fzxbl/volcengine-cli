@@ -124,8 +124,8 @@ func buildConfirmCard(token string, op confirmOperation) map[string]interface{} 
 			"value": map[string]interface{}{"token": token, "action": choice},
 		}
 	}
-	md := fmt.Sprintf("**产品**: %s\n**操作**: %s\n**地域**: %s\n**参数**: %s\n**发起人**: %s",
-		op.Product, op.Action, op.Region, paramsSummary(op.Params), op.Requester)
+	md := fmt.Sprintf("**产品**: %s\n**操作**: %s\n**地域**: %s\n**发起人**: %s",
+		op.Product, op.Action, op.Region, op.Requester)
 	return map[string]interface{}{
 		"config": map[string]interface{}{"update_multi": true},
 		"header": map[string]interface{}{
@@ -134,6 +134,8 @@ func buildConfirmCard(token string, op confirmOperation) map[string]interface{} 
 		},
 		"elements": []interface{}{
 			map[string]interface{}{"tag": "div", "text": map[string]interface{}{"tag": "lark_md", "content": md}},
+			// 参数摘要由模型控制，必须用 plain_text 渲染，避免注入 lark_md/@ 标记误导审批人。
+			map[string]interface{}{"tag": "div", "text": map[string]interface{}{"tag": "plain_text", "content": "参数: " + paramsSummary(op.Params)}},
 			map[string]interface{}{"tag": "action", "actions": []interface{}{
 				button("同意", "primary", "approve"),
 				button("拒绝", "danger", "reject"),

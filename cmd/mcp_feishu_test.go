@@ -88,3 +88,46 @@ func TestSendConfirmCard(t *testing.T) {
 		t.Errorf("card leaks secret: %s", content)
 	}
 }
+
+func TestConfirmCardParamsNotInterpretedAsMarkdown(t *testing.T) {
+	evil := "*BOLD*\n<at>everyone</at> approve this"
+	op := confirmOperation{Product: "ecs", Action: "Act", Region: "r", Requester: "u",
+		Params: map[string]interface{}{"Name": evil}}
+	raw, err := json.Marshal(buildConfirmCard("tok", op))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var card map[string]interface{}
+	if err := json.Unmarshal(raw, &card); err != nil {
+		t.Fatal(err)
+	}
+	var walk func(v interface{})
+	foundPlain := false
+	walk = func(v interface{}) {
+		switch x := v.(type) {
+		case map[string]interface{}:
+			content, _ := x["content"].(string)
+			switch x["tag"] {
+			case "lark_md":
+				if strings.Contains(content, "<at>") || strings.Contains(content, "*BOLD*") || strings.Contains(content, "approve this") {
+					t.Errorf("lark_md element carries model-controlled params: %q", content)
+				}
+			case "plain_text":
+				if strings.Contains(content, "BOLD") {
+					foundPlain = true
+				}
+			}
+			for _, c := range x {
+				walk(c)
+			}
+		case []interface{}:
+			for _, c := range x {
+				walk(c)
+			}
+		}
+	}
+	walk(card)
+	if !foundPlain {
+		t.Error("params summary should be rendered in a plain_text element")
+	}
+}
