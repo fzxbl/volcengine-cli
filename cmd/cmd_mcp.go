@@ -52,6 +52,19 @@ type mcpCommandOptions struct {
 	// EnableRunScript registers run_script: trusted local Python execution.
 	EnableRunScript bool
 	ScriptPython    string
+
+	// Strong confirmation (feishu human-in-the-loop). Enabled only when the
+	// static token, feishu and redis groups are all configured.
+	StaticToken          string
+	FeishuAppID          string
+	FeishuAppSecret      string
+	FeishuCardEncryptKey string
+	RequesterHeader      string
+	RedisAddr            string
+	RedisPassword        string
+	RedisDB              int
+	RedisKeyPrefix       string
+	ConfirmTimeout       time.Duration
 }
 
 func init() {
@@ -173,6 +186,16 @@ func newMCPCommand() *cobra.Command {
 	command.Flags().StringSliceVar(&options.OAuthScopes, "oauth-scopes", nil, tr("Required OAuth scopes"))
 	command.Flags().BoolVar(&options.EnableRunScript, "enable-run-script", false, tr("Enable run_script: trusted local Python execution with your OS privileges (stdio only, not a sandbox)"))
 	command.Flags().StringVar(&options.ScriptPython, "script-python", "", tr("Absolute path of the CPython 3.9+ interpreter for run_script"))
+	command.Flags().StringVar(&options.StaticToken, "mcp-token", "", tr("Static Bearer token clients must present (strong confirmation)"))
+	command.Flags().StringVar(&options.FeishuAppID, "feishu-app-id", "", tr("Feishu app ID for strong confirmation"))
+	command.Flags().StringVar(&options.FeishuAppSecret, "feishu-app-secret", "", tr("Feishu app secret for strong confirmation (prefer VOLCENGINE_MCP_FEISHU_APP_SECRET)"))
+	command.Flags().StringVar(&options.FeishuCardEncryptKey, "feishu-card-encrypt-key", "", tr("Feishu card callback encrypt key (prefer VOLCENGINE_MCP_FEISHU_CARD_ENCRYPT_KEY)"))
+	command.Flags().StringVar(&options.RequesterHeader, "requester-header", defaultMCPRequesterHeader, tr("HTTP header carrying the requester identity"))
+	command.Flags().StringVar(&options.RedisAddr, "redis-addr", "", tr("Redis address for strong confirmation state"))
+	command.Flags().StringVar(&options.RedisPassword, "redis-password", "", tr("Redis password (prefer VOLCENGINE_MCP_REDIS_PASSWORD)"))
+	command.Flags().IntVar(&options.RedisDB, "redis-db", 0, tr("Redis database number"))
+	command.Flags().StringVar(&options.RedisKeyPrefix, "redis-key-prefix", "", tr("Redis key prefix"))
+	command.Flags().DurationVar(&options.ConfirmTimeout, "confirm-timeout", defaultMCPConfirmTimeout, tr("How long to wait for a confirmation"))
 	command.SetUsageTemplate(mcpUsageTemplate())
 	return command
 }
