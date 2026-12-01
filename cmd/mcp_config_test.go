@@ -51,7 +51,7 @@ func TestParseMCPRequestMetadata(t *testing.T) {
 	header := make(http.Header)
 	header.Set(mcpCredentialsHeader, payload)
 
-	metadata, err := parseMCPRequestMetadata(header)
+	metadata, err := parseMCPRequestMetadata(header, defaultMCPRequesterHeader)
 	if err != nil {
 		t.Fatalf("parseMCPRequestMetadata() error = %v", err)
 	}
@@ -65,7 +65,7 @@ func TestParseMCPRequestMetadataRejectsPartialCredentials(t *testing.T) {
 	header := make(http.Header)
 	header.Set(mcpCredentialsHeader, payload)
 
-	if _, err := parseMCPRequestMetadata(header); err == nil {
+	if _, err := parseMCPRequestMetadata(header, defaultMCPRequesterHeader); err == nil {
 		t.Fatal("expected partial credentials to be rejected")
 	}
 }
@@ -79,5 +79,35 @@ func TestResolveMCPTransport(t *testing.T) {
 	}
 	if _, err := resolveMCPTransport(mcpTransportStdio, true, true); err == nil {
 		t.Fatal("expected stdio with OAuth to fail")
+	}
+}
+
+func TestParseRequesterHeader(t *testing.T) {
+	const name = "X-Test-Requester"
+	tests := []struct {
+		name  string
+		value string
+		set   bool
+		want  string
+	}{
+		{"trimmed", "  ou_abc123  ", true, "ou_abc123"},
+		{"missing", "", false, ""},
+		{"too long ignored", strings.Repeat("a", 257), true, ""},
+		{"max length kept", strings.Repeat("a", 256), true, strings.Repeat("a", 256)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			header := http.Header{}
+			if tt.set {
+				header.Set(name, tt.value)
+			}
+			metadata, err := parseMCPRequestMetadata(header, name)
+			if err != nil {
+				t.Fatalf("error = %v", err)
+			}
+			if metadata.Requester != tt.want {
+				t.Fatalf("Requester = %q, want %q", metadata.Requester, tt.want)
+			}
+		})
 	}
 }

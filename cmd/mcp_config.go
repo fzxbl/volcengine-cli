@@ -12,6 +12,8 @@ import (
 	"strings"
 )
 
+const mcpRequesterMaxLength = 256
+
 const (
 	defaultMCPRegion = "cn-beijing"
 
@@ -30,6 +32,9 @@ type mcpCredentials struct {
 
 type mcpRequestMetadata struct {
 	Credentials *mcpCredentials
+	// Requester is the trusted upstream-supplied requester identity (e.g. a
+	// feishu open_id). It is default-trusted and empty when absent or invalid.
+	Requester string
 }
 
 type mcpRequestMetadataContextKey struct{}
@@ -53,8 +58,13 @@ func normalizeMCPRegion(value string) (string, error) {
 	return region, nil
 }
 
-func parseMCPRequestMetadata(header http.Header) (mcpRequestMetadata, error) {
+func parseMCPRequestMetadata(header http.Header, requesterHeader string) (mcpRequestMetadata, error) {
 	metadata := mcpRequestMetadata{}
+	if requesterHeader != "" {
+		if requester := strings.TrimSpace(header.Get(requesterHeader)); len(requester) <= mcpRequesterMaxLength {
+			metadata.Requester = requester
+		}
+	}
 	encoded := strings.TrimSpace(header.Get(mcpCredentialsHeader))
 	if encoded == "" {
 		return metadata, nil
@@ -86,9 +96,9 @@ func parseMCPRequestMetadata(header http.Header) (mcpRequestMetadata, error) {
 	return metadata, nil
 }
 
-func mcpRequestMetadataMiddleware(next http.Handler) http.Handler {
+func mcpRequestMetadataMiddleware(next http.Handler, requesterHeader string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		metadata, err := parseMCPRequestMetadata(r.Header)
+		metadata, err := parseMCPRequestMetadata(r.Header, requesterHeader)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return

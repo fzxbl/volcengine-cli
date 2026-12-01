@@ -378,13 +378,17 @@ func runMCPHTTP(ctx context.Context, listener net.Listener, baseURL string, opti
 		}))
 	}
 
+	requesterHeader := strings.TrimSpace(options.RequesterHeader)
+	if requesterHeader == "" {
+		requesterHeader = defaultMCPRequesterHeader
+	}
 	securedMux := http.NewServeMux()
 	for _, route := range []string{joinMCPRoute(basePath, endpoint), joinMCPRoute(basePath, "/message")} {
 		if route == joinMCPRoute(basePath, "/message") && options.Transport != mcpTransportSSE {
 			continue
 		}
 		handler := http.Handler(mux)
-		handler = mcpRequestMetadataMiddleware(handler)
+		handler = mcpRequestMetadataMiddleware(handler, requesterHeader)
 		if oauthMiddleware != nil {
 			handler = oauthMiddleware(handler)
 		}
