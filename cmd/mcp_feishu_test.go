@@ -1,0 +1,90 @@
+package cmd
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+)
+
+func TestVerifyFeishuCardSignature(t *testing.T) {
+	// 期望摘要由独立命令计算: printf '%s' '1700000000nonce123keyabc{"a":1}' | sha256sum
+	const want = "831a30b90150028003153439d6abeffc473bb1287ffc0e8696ff98b96ff98aa1"
+	ts, nonce, key, body := "1700000000", "nonce123", "keyabc", `{"a":1}`
+
+	if !verifyFeishuCardSignature(ts, nonce, key, body, want) {
+		t.Fatal("known vector should verify")
+	}
+	if verifyFeishuCardSignature(ts, nonce, key, `{"a":2}`, want) {
+		t.Fatal("tampered body must fail")
+	}
+	if verifyFeishuCardSignature(ts, nonce, "otherkey", body, want) {
+		t.Fatal("wrong key must fail")
+	}
+	if verifyFeishuCardSignature(ts, nonce, key, body, strings.ToUpper(want)) {
+		t.Fatal("uppercase signature must fail")
+	}
+	for _, bad := range []string{"", "garbage", want[:10]} {
+		if verifyFeishuCardSignature(ts, nonce, key, body, bad) {
+			t.Fatalf("bad signature %q must fail", bad)
+		}
+	}
+}
+
+func TestSendConfirmCard(t *testing.T) {
+	var tokenCalls int32
+	var msgBodies []map[string]interface{}
+	var rawQuery, auth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/open-apis/auth/v3/tenant_access_token/internal":
+			atomic.AddInt32(&tokenCalls, 1)
+			io.WriteString(w, `{"code":0,"tenant_access_token":"t-abc","expire":7200}`)
+		case "/open-apis/im/v1/messages":
+			rawQuery = r.URL.RawQuery
+			auth = r.Header.Get("Authorization")
+			var m map[string]interface{}
+			_ = json.NewDecoder(r.Body).Decode(&m)
+			msgBodies = append(msgBodies, m)
+			io.WriteString(w, `{"code":0,"msg":"ok"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := newFeishuClient("app", "secret")
+	c.baseURL = srv.URL
+	op := confirmOperation{Product: "ecs", Action: "DeleteInstance", Region: "cn-beijing", Requester: "ou_req",
+		Params: map[string]interface{}{"InstanceId": "i-1", "SecretAccessKey": "SUPERSECRETVALUE"}}
+	for i := 0; i < 2; i++ {
+		if err := c.SendConfirmCard(context.Background(), "ou_x", "tok-123", op); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if tokenCalls != 1 {
+		t.Fatalf("token fetched %d times, want 1", tokenCalls)
+	}
+	if !strings.Contains(rawQuery, "receive_id_type=open_id") {
+		t.Fatalf("query = %q", rawQuery)
+	}
+	if auth != "Bearer t-abc" {
+		t.Fatalf("auth = %q", auth)
+	}
+	if len(msgBodies) != 2 || msgBodies[0]["receive_id"] != "ou_x" || msgBodies[0]["msg_type"] != "interactive" {
+		t.Fatalf("bad body: %v", msgBodies)
+	}
+	content, _ := msgBodies[0]["content"].(string)
+	for _, s := range []string{"tok-123", "同意", "拒绝", "ecs", "DeleteInstance", "cn-beijing", "ou_req", "i-1"} {
+		if !strings.Contains(content, s) {
+			t.Errorf("card missing %q: %s", s, content)
+		}
+	}
+	if strings.Contains(content, "SUPERSECRETVALUE") {
+		t.Errorf("card leaks secret: %s", content)
+	}
+}
