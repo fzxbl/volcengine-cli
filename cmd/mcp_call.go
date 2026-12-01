@@ -15,6 +15,7 @@ type volcengineMCPInvoker struct {
 	explicitProfile string
 	startupRegion   string
 	reloadConfig    func() *Configure
+	confirmer       mcpConfirmer
 }
 
 var mcpClientInitMu sync.Mutex
@@ -79,7 +80,7 @@ func (i *volcengineMCPInvoker) CallAPI(ctx context.Context, serviceName, action,
 	if err != nil {
 		return nil, err
 	}
-	if err := enforceGivenSafetyPolicy(policy, serviceName, action, yes, false, tr("call the same MCP tool again with yes=true"), safetyDeniedForModel()); err != nil {
+	if err := i.enforceMCPSafety(ctx, policy, serviceName, action, callRegion, parameters, yes); err != nil {
 		return nil, err
 	}
 	client, err := i.resolveClient(callRegion, mcpRequestMetadataFromContext(ctx))
