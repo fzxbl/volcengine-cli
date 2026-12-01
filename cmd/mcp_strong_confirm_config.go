@@ -2,7 +2,9 @@ package cmd
 
 import (
 	"fmt"
+	"github.com/redis/go-redis/v9"
 	"github.com/spf13/pflag"
+	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -98,4 +100,43 @@ func applyStrongConfirmEnvironment(flags *pflag.FlagSet, options *mcpCommandOpti
 		}
 	}
 	return nil
+}
+
+// strongConfirmRuntime holds the components built when strong confirmation is
+// enabled.
+type strongConfirmRuntime struct {
+	confirmer mcpConfirmer
+	callback  http.Handler
+	redis     *redis.Client
+}
+
+func (r *strongConfirmRuntime) close() { _ = r.redis.Close() }
+
+// newStrongConfirmRuntime validates the options and, when strong confirmation
+// is enabled, builds the Redis store, Feishu client, auditor, confirmer and
+// callback handler. It returns nil, nil when strong confirmation is not
+// configured.
+func newStrongConfirmRuntime(o mcpCommandOptions) (*strongConfirmRuntime, error) {
+	if err := validateStrongConfirmOptions(o); err != nil {
+		return nil, err
+	}
+	if !strongConfirmEnabled(o) {
+		return nil, nil
+	}
+	client := redis.NewClient(&redis.Options{Addr: o.RedisAddr, Password: o.RedisPassword, DB: o.RedisDB})
+	prefix := o.RedisKeyPrefix
+	if prefix != "" && !strings.HasSuffix(prefix, ":") {
+		prefix += ":"
+	}
+	store := newRedisPendingStore(client, prefix)
+	auditor := newJSONConfirmAuditor(os.Stderr)
+	replica, _ := os.Hostname()
+	return &strongConfirmRuntime{
+		confirmer: &feishuConfirmer{
+			store: store, feishu: newFeishuClient(o.FeishuAppID, o.FeishuAppSecret),
+			auditor: auditor, timeout: o.ConfirmTimeout, replica: replica,
+		},
+		callback: newFeishuCallbackHandler(store, o.FeishuCardEncryptKey, auditor),
+		redis:    client,
+	}, nil
 }

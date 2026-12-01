@@ -165,6 +165,9 @@ func newMCPCommand() *cobra.Command {
 				return err
 			}
 			options.Transport = transportName
+			if err := validateStrongConfirmOptions(options); err != nil {
+				return err
+			}
 			return runMCP(command.Context(), options)
 		},
 	}
@@ -217,6 +220,9 @@ func mcpUsageTemplate() string {
 type mcpToolDependencies struct {
 	search       mcpAPISearchModule
 	scriptRunner mcpScriptRunner
+	// feishuCallback serves the Feishu card callback when strong
+	// confirmation is enabled.
+	feishuCallback http.Handler
 }
 
 func runMCP(parent context.Context, options mcpCommandOptions) error {
@@ -230,6 +236,15 @@ func runMCP(parent context.Context, options mcpCommandOptions) error {
 	dependencies, err := newMCPToolDependencies(parent, options, invoker)
 	if err != nil {
 		return err
+	}
+	strong, err := newStrongConfirmRuntime(options)
+	if err != nil {
+		return err
+	}
+	if strong != nil {
+		defer strong.close()
+		invoker.confirmer = strong.confirmer
+		dependencies.feishuCallback = strong.callback
 	}
 	if options.Transport == mcpTransportStdio {
 		return runMCPStdio(invoker, dependencies)
@@ -378,31 +393,7 @@ func runMCPHTTP(ctx context.Context, listener net.Listener, baseURL string, opti
 		}))
 	}
 
-	requesterHeader := strings.TrimSpace(options.RequesterHeader)
-	if requesterHeader == "" {
-		requesterHeader = defaultMCPRequesterHeader
-	}
-	securedMux := http.NewServeMux()
-	for _, route := range []string{joinMCPRoute(basePath, endpoint), joinMCPRoute(basePath, "/message")} {
-		if route == joinMCPRoute(basePath, "/message") && options.Transport != mcpTransportSSE {
-			continue
-		}
-		handler := http.Handler(mux)
-		handler = mcpRequestMetadataMiddleware(handler, requesterHeader)
-		if oauthMiddleware != nil {
-			handler = oauthMiddleware(handler)
-		}
-		handler = mcpHTTPSecurityMiddleware(handler, baseURL)
-		securedMux.Handle(route, handler)
-	}
-	if options.OAuth {
-		// Protected Resource Metadata is public and read by browser-based
-		// clients cross-origin.
-		securedMux.Handle(metadataPath, mcpOAuthPublicMiddleware(mux))
-	}
-	if oauthProxy != nil {
-		oauthProxy.register(securedMux, basePath)
-	}
+	securedMux := newMCPSecuredMux(mux, baseURL, basePath, endpoint, options, oauthMiddleware, oauthProxy, metadataPath, dependencies.feishuCallback)
 
 	httpServer := &http.Server{
 		Handler:           securedMux,
@@ -442,6 +433,47 @@ func runMCPHTTP(ctx context.Context, listener net.Listener, baseURL string, opti
 		result = err
 	}
 	return result
+}
+
+// newMCPSecuredMux wraps the MCP routes with request metadata, authentication
+// and HTTP security middleware. With strong confirmation enabled the routes
+// require the static bearer token (instead of OAuth) and feishuCallback is
+// registered unauthenticated: Feishu does not hold the token and the handler
+// verifies the Feishu signature itself.
+func newMCPSecuredMux(mux *http.ServeMux, baseURL, basePath, endpoint string, options mcpCommandOptions, oauthMiddleware func(http.Handler) http.Handler, oauthProxy *mcpOAuthProxy, metadataPath string, feishuCallback http.Handler) http.Handler {
+	requesterHeader := strings.TrimSpace(options.RequesterHeader)
+	if requesterHeader == "" {
+		requesterHeader = defaultMCPRequesterHeader
+	}
+	authMiddleware := oauthMiddleware
+	if strongConfirmEnabled(options) {
+		authMiddleware = mcpStaticTokenMiddleware(options.StaticToken)
+	}
+	securedMux := http.NewServeMux()
+	for _, route := range []string{joinMCPRoute(basePath, endpoint), joinMCPRoute(basePath, "/message")} {
+		if route == joinMCPRoute(basePath, "/message") && options.Transport != mcpTransportSSE {
+			continue
+		}
+		handler := http.Handler(mux)
+		handler = mcpRequestMetadataMiddleware(handler, requesterHeader)
+		if authMiddleware != nil {
+			handler = authMiddleware(handler)
+		}
+		handler = mcpHTTPSecurityMiddleware(handler, baseURL)
+		securedMux.Handle(route, handler)
+	}
+	if options.OAuth {
+		// Protected Resource Metadata is public and read by browser-based
+		// clients cross-origin.
+		securedMux.Handle(metadataPath, mcpOAuthPublicMiddleware(mux))
+	}
+	if oauthProxy != nil {
+		oauthProxy.register(securedMux, basePath)
+	}
+	if feishuCallback != nil {
+		securedMux.Handle(joinMCPRoute(basePath, "/feishu/callback"), mcpHTTPSecurityMiddleware(feishuCallback, baseURL))
+	}
+	return securedMux
 }
 
 // validateMCPOAuthOptions rejects OAuth settings without --oauth: the
