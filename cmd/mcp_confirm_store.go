@@ -112,11 +112,20 @@ func (s *redisPendingStore) Wait(ctx context.Context, token string, timeout time
 	ch := sub.Channel()
 	for {
 		select {
-		case msg, ok := <-ch:
+		case _, ok := <-ch:
 			if !ok {
 				return confirmDecision{}, errors.New("confirmation subscription closed")
 			}
-			return decodeDecision([]byte(msg.Payload))
+			// The payload is only a wakeup signal. The SETNX-stored value is the
+			// authoritative first decision, so re-read it instead of trusting the message.
+			data, err := s.client.Get(ctx, s.resultKey(token)).Bytes()
+			if err != nil {
+				if ctx.Err() != nil {
+					return confirmDecision{}, fmt.Errorf("confirmation wait canceled: %w", ctx.Err())
+				}
+				return confirmDecision{}, fmt.Errorf("read confirmation result: %w", err)
+			}
+			return decodeDecision(data)
 		case <-timer.C:
 			return confirmDecision{}, fmt.Errorf("confirmation wait timeout after %s", timeout)
 		case <-ctx.Done():

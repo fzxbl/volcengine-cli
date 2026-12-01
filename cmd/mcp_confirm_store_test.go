@@ -90,3 +90,49 @@ func TestWaitContextCancelReturnsReject(t *testing.T) {
 		t.Fatalf("d=%+v err=%v", d, err)
 	}
 }
+
+func TestWaitLiveWaiterFirstDecisionWins(t *testing.T) {
+	store, _ := newTestPendingStore(t)
+	ctx := context.Background()
+	if err := store.CreatePending(ctx, "tok7", pendingRecord{Requester: "u"}, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	type res struct {
+		d   confirmDecision
+		err error
+	}
+	out := make(chan res, 1)
+	go func() {
+		d, err := store.Wait(ctx, "tok7", 5*time.Second)
+		out <- res{d, err}
+	}()
+	time.Sleep(300 * time.Millisecond) // let Wait block in select
+	_ = store.PublishResult(ctx, "tok7", confirmDecision{Approved: false, Operator: "first"})
+	_ = store.PublishResult(ctx, "tok7", confirmDecision{Approved: true, Operator: "second"})
+	r := <-out
+	if r.err != nil || r.d.Approved || r.d.Operator != "first" {
+		t.Fatalf("d=%+v err=%v", r.d, r.err)
+	}
+}
+
+// A live waiter must trust the stored (SETNX) value, not the published payload.
+func TestWaitIgnoresConflictingPublishedPayload(t *testing.T) {
+	store, _ := newTestPendingStore(t)
+	ctx := context.Background()
+	out := make(chan confirmDecision, 1)
+	go func() {
+		d, _ := store.Wait(ctx, "tok8", 5*time.Second)
+		out <- d
+	}()
+	time.Sleep(300 * time.Millisecond)
+	if err := store.client.Set(ctx, store.resultKey("tok8"), `{"Approved":false,"Operator":"stored"}`, time.Minute).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.client.Publish(ctx, store.channel("tok8"), `{"Approved":true,"Operator":"forged"}`).Err(); err != nil {
+		t.Fatal(err)
+	}
+	d := <-out
+	if d.Approved || d.Operator != "stored" {
+		t.Fatalf("d=%+v", d)
+	}
+}
