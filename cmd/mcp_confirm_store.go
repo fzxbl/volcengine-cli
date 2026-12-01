@@ -1,0 +1,134 @@
+package cmd
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+)
+
+// resultKeyTTL bounds how long a published decision lingers in Redis.
+const resultKeyTTL = 10 * time.Minute
+
+type pendingRecord struct {
+	Requester string
+	Product   string
+	Action    string
+	Region    string
+}
+
+type confirmDecision struct {
+	Approved bool
+	Operator string
+}
+
+type pendingStore interface {
+	CreatePending(ctx context.Context, token string, rec pendingRecord, ttl time.Duration) error
+	GetPending(ctx context.Context, token string) (pendingRecord, bool, error)
+	Wait(ctx context.Context, token string, timeout time.Duration) (confirmDecision, error)
+	PublishResult(ctx context.Context, token string, d confirmDecision) error
+}
+
+type redisPendingStore struct {
+	client    redis.UniversalClient
+	keyPrefix string
+}
+
+func newRedisPendingStore(client redis.UniversalClient, keyPrefix string) *redisPendingStore {
+	return &redisPendingStore{client: client, keyPrefix: keyPrefix}
+}
+
+func (s *redisPendingStore) pendingKey(token string) string { return s.keyPrefix + "pending:" + token }
+func (s *redisPendingStore) resultKey(token string) string  { return s.keyPrefix + "result:" + token }
+func (s *redisPendingStore) channel(token string) string    { return s.keyPrefix + "confirm:" + token }
+
+func (s *redisPendingStore) CreatePending(ctx context.Context, token string, rec pendingRecord, ttl time.Duration) error {
+	data, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	return s.client.Set(ctx, s.pendingKey(token), data, ttl).Err()
+}
+
+func (s *redisPendingStore) GetPending(ctx context.Context, token string) (pendingRecord, bool, error) {
+	var rec pendingRecord
+	data, err := s.client.Get(ctx, s.pendingKey(token)).Bytes()
+	if errors.Is(err, redis.Nil) {
+		return rec, false, nil
+	}
+	if err != nil {
+		return rec, false, err
+	}
+	if err := json.Unmarshal(data, &rec); err != nil {
+		return rec, false, err
+	}
+	return rec, true, nil
+}
+
+// PublishResult stores the decision once (SET NX with TTL) and notifies waiters.
+// A repeated call does not overwrite the first decision.
+func (s *redisPendingStore) PublishResult(ctx context.Context, token string, d confirmDecision) error {
+	data, err := json.Marshal(d)
+	if err != nil {
+		return err
+	}
+	if err := s.client.SetNX(ctx, s.resultKey(token), data, resultKeyTTL).Err(); err != nil {
+		return err
+	}
+	return s.client.Publish(ctx, s.channel(token), data).Err()
+}
+
+// Wait blocks until a decision arrives, the timeout elapses or ctx is done.
+// It subscribes before reading the result key so a result published earlier is not missed.
+// Timeout and cancellation fail closed (Approved=false with an error).
+func (s *redisPendingStore) Wait(ctx context.Context, token string, timeout time.Duration) (confirmDecision, error) {
+	sub := s.client.Subscribe(ctx, s.channel(token))
+	defer sub.Close()
+	// Block until the SUBSCRIBE is confirmed by the server.
+	if _, err := sub.Receive(ctx); err != nil {
+		if ctx.Err() != nil {
+			return confirmDecision{}, fmt.Errorf("confirmation wait canceled: %w", ctx.Err())
+		}
+		return confirmDecision{}, fmt.Errorf("subscribe confirmation channel: %w", err)
+	}
+
+	// Subscribed: now a result published before the subscription is found via the key.
+	data, err := s.client.Get(ctx, s.resultKey(token)).Bytes()
+	if err == nil {
+		return decodeDecision(data)
+	}
+	if !errors.Is(err, redis.Nil) {
+		if ctx.Err() != nil {
+			return confirmDecision{}, fmt.Errorf("confirmation wait canceled: %w", ctx.Err())
+		}
+		return confirmDecision{}, fmt.Errorf("read confirmation result: %w", err)
+	}
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	ch := sub.Channel()
+	for {
+		select {
+		case msg, ok := <-ch:
+			if !ok {
+				return confirmDecision{}, errors.New("confirmation subscription closed")
+			}
+			return decodeDecision([]byte(msg.Payload))
+		case <-timer.C:
+			return confirmDecision{}, fmt.Errorf("confirmation wait timeout after %s", timeout)
+		case <-ctx.Done():
+			return confirmDecision{}, fmt.Errorf("confirmation wait canceled: %w", ctx.Err())
+		}
+	}
+}
+
+func decodeDecision(data []byte) (confirmDecision, error) {
+	var d confirmDecision
+	if err := json.Unmarshal(data, &d); err != nil {
+		return confirmDecision{}, fmt.Errorf("decode confirmation result: %w", err)
+	}
+	return d, nil
+}
