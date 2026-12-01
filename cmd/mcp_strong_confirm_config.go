@@ -2,6 +2,8 @@ package cmd
 
 import (
 	"fmt"
+	"github.com/spf13/pflag"
+	"os"
 	"strings"
 	"time"
 )
@@ -52,6 +54,48 @@ func validateStrongConfirmOptions(o mcpCommandOptions) error {
 	}
 	if o.OAuth {
 		return fmt.Errorf("strong confirmation uses a static token and conflicts with --oauth")
+	}
+	return nil
+}
+
+// applyStrongConfirmEnvironment fills strong-confirm options from VOLCENGINE_MCP_*
+// environment variables for flags that were not passed on the command line.
+func applyStrongConfirmEnvironment(flags *pflag.FlagSet, options *mcpCommandOptions) error {
+	for _, setting := range []struct {
+		flag, environment string
+		target            *string
+	}{
+		{"mcp-token", "VOLCENGINE_MCP_TOKEN", &options.StaticToken},
+		{"feishu-app-id", "VOLCENGINE_MCP_FEISHU_APP_ID", &options.FeishuAppID},
+		{"feishu-app-secret", "VOLCENGINE_MCP_FEISHU_APP_SECRET", &options.FeishuAppSecret},
+		{"feishu-card-encrypt-key", "VOLCENGINE_MCP_FEISHU_CARD_ENCRYPT_KEY", &options.FeishuCardEncryptKey},
+		{"requester-header", "VOLCENGINE_MCP_REQUESTER_HEADER", &options.RequesterHeader},
+		{"redis-addr", "VOLCENGINE_MCP_REDIS_ADDR", &options.RedisAddr},
+		{"redis-password", "VOLCENGINE_MCP_REDIS_PASSWORD", &options.RedisPassword},
+		{"redis-key-prefix", "VOLCENGINE_MCP_REDIS_KEY_PREFIX", &options.RedisKeyPrefix},
+	} {
+		if !flags.Changed(setting.flag) {
+			if value := os.Getenv(setting.environment); value != "" {
+				*setting.target = value
+			}
+		}
+		*setting.target = strings.TrimSpace(*setting.target)
+	}
+	if !flags.Changed("redis-db") {
+		db, err := environmentIntOrDefault("VOLCENGINE_MCP_REDIS_DB", options.RedisDB)
+		if err != nil {
+			return err
+		}
+		options.RedisDB = db
+	}
+	if !flags.Changed("confirm-timeout") {
+		if value := strings.TrimSpace(os.Getenv("VOLCENGINE_MCP_CONFIRM_TIMEOUT")); value != "" {
+			timeout, err := time.ParseDuration(value)
+			if err != nil {
+				return fmt.Errorf("invalid VOLCENGINE_MCP_CONFIRM_TIMEOUT %q: %w", value, err)
+			}
+			options.ConfirmTimeout = timeout
+		}
 	}
 	return nil
 }

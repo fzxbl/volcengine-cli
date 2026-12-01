@@ -1,8 +1,10 @@
 package cmd
 
 import (
+	"github.com/spf13/pflag"
 	"strings"
 	"testing"
+	"time"
 )
 
 func fullStrongConfirmOptions() mcpCommandOptions {
@@ -61,5 +63,34 @@ func TestValidateStrongConfirmOptions(t *testing.T) {
 				t.Fatalf("error = %v, want containing %q", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+func TestApplyStrongConfirmEnvironment(t *testing.T) {
+	t.Setenv("VOLCENGINE_MCP_TOKEN", "envtok")
+	t.Setenv("VOLCENGINE_MCP_FEISHU_APP_ID", " envapp ")
+	t.Setenv("VOLCENGINE_MCP_REDIS_DB", "3")
+	t.Setenv("VOLCENGINE_MCP_CONFIRM_TIMEOUT", "90s")
+	t.Setenv("VOLCENGINE_MCP_REDIS_ADDR", "env:6379")
+
+	flags := pflag.NewFlagSet("t", pflag.ContinueOnError)
+	var o mcpCommandOptions
+	flags.StringVar(&o.RedisAddr, "redis-addr", "", "")
+	flags.StringVar(&o.StaticToken, "mcp-token", "", "")
+	if err := flags.Parse([]string{"--redis-addr", "flag:6379"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := applyStrongConfirmEnvironment(flags, &o); err != nil {
+		t.Fatal(err)
+	}
+	if o.StaticToken != "envtok" || o.FeishuAppID != "envapp" || o.RedisDB != 3 || o.ConfirmTimeout != 90*time.Second {
+		t.Fatalf("env not applied: %+v", o)
+	}
+	if o.RedisAddr != "flag:6379" {
+		t.Fatalf("flag must win over env, got %q", o.RedisAddr)
+	}
+	t.Setenv("VOLCENGINE_MCP_CONFIRM_TIMEOUT", "bogus")
+	if err := applyStrongConfirmEnvironment(pflag.NewFlagSet("t", pflag.ContinueOnError), &mcpCommandOptions{}); err == nil {
+		t.Fatal("expected error for invalid timeout")
 	}
 }

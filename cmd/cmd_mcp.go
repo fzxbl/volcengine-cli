@@ -156,6 +156,10 @@ func newMCPCommand() *cobra.Command {
 				options.ScriptPython = strings.TrimSpace(os.Getenv(scriptPythonEnvironment))
 			}
 
+			if err := applyStrongConfirmEnvironment(command.Flags(), &options); err != nil {
+				return err
+			}
+
 			transportName, err := resolveMCPTransport(options.Transport, command.Flags().Changed("transport") || options.Transport != "", options.OAuth)
 			if err != nil {
 				return err
