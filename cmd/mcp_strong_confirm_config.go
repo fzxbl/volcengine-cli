@@ -105,6 +105,45 @@ func applyStrongConfirmEnvironment(flags *pflag.FlagSet, options *mcpCommandOpti
 	return nil
 }
 
+// applyStrongConfirmConfig fills non-secret strong-confirm options from the
+// config.json mcp section. It only applies when the flag was not passed and the
+// matching environment variable is unset, so config ranks below flag and env
+// but above the built-in default. Secrets are never read from config.
+func applyStrongConfirmConfig(flags *pflag.FlagSet, options *mcpCommandOptions, cfg *Configure) error {
+	if cfg == nil || cfg.MCP == nil {
+		return nil
+	}
+	m := cfg.MCP
+	unset := func(flag, environment string) bool {
+		return !flags.Changed(flag) && os.Getenv(environment) == ""
+	}
+	for _, setting := range []struct {
+		flag, environment, value string
+		target                   *string
+	}{
+		{"requester-meta-key", "VOLCENGINE_MCP_REQUESTER_META_KEY", m.RequesterMetaKey, &options.RequesterMetaKey},
+		{"requester-header", "VOLCENGINE_MCP_REQUESTER_HEADER", m.RequesterHeader, &options.RequesterHeader},
+		{"redis-addr", "VOLCENGINE_MCP_REDIS_ADDR", m.RedisAddr, &options.RedisAddr},
+		{"redis-key-prefix", "VOLCENGINE_MCP_REDIS_KEY_PREFIX", m.RedisKeyPrefix, &options.RedisKeyPrefix},
+		{"feishu-app-id", "VOLCENGINE_MCP_FEISHU_APP_ID", m.FeishuAppID, &options.FeishuAppID},
+	} {
+		if value := strings.TrimSpace(setting.value); value != "" && unset(setting.flag, setting.environment) {
+			*setting.target = value
+		}
+	}
+	if m.RedisDB != 0 && unset("redis-db", "VOLCENGINE_MCP_REDIS_DB") {
+		options.RedisDB = m.RedisDB
+	}
+	if value := strings.TrimSpace(m.ConfirmTimeout); value != "" && unset("confirm-timeout", "VOLCENGINE_MCP_CONFIRM_TIMEOUT") {
+		timeout, err := time.ParseDuration(value)
+		if err != nil {
+			return fmt.Errorf("invalid mcp.confirmTimeout %q in config: %w", value, err)
+		}
+		options.ConfirmTimeout = timeout
+	}
+	return nil
+}
+
 // strongConfirmRuntime holds the components built when strong confirmation is
 // enabled.
 type strongConfirmRuntime struct {

@@ -161,6 +161,10 @@ func newMCPCommand() *cobra.Command {
 				return err
 			}
 
+			if err := applyStrongConfirmConfig(command.Flags(), &options, runtimeConfig()); err != nil {
+				return err
+			}
+
 			transportName, err := resolveMCPTransport(options.Transport, command.Flags().Changed("transport") || options.Transport != "", options.OAuth)
 			if err != nil {
 				return err

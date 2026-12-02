@@ -55,6 +55,21 @@ type Configure struct {
 	Profiles    map[string]*Profile    `json:"profiles"`
 	EnableColor bool                   `json:"enableColor"`
 	SsoSession  map[string]*SsoSession `json:"sso-session"`
+	MCP         *MCPConfig             `json:"mcp,omitempty"`
+}
+
+// MCPConfig holds non-secret `ve mcp` strong-confirm options. Precedence is
+// flag > env var > this section > built-in default.
+// Secrets (static token, feishu app secret, feishu card encrypt key, redis
+// password) must NEVER be added here: they are read from flags/env only.
+type MCPConfig struct {
+	RequesterMetaKey string `json:"requesterMetaKey,omitempty"`
+	RequesterHeader  string `json:"requesterHeader,omitempty"`
+	RedisAddr        string `json:"redisAddr,omitempty"`
+	RedisDB          int    `json:"redisDB,omitempty"`
+	RedisKeyPrefix   string `json:"redisKeyPrefix,omitempty"`
+	ConfirmTimeout   string `json:"confirmTimeout,omitempty"` // Go duration string, e.g. "300s"
+	FeishuAppID      string `json:"feishuAppID,omitempty"`
 }
 
 type Profile struct {
