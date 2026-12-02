@@ -66,7 +66,7 @@ func (i recordingMCPInvoker) CallAPI(ctx context.Context, _, _, region string, _
 
 func TestRegisterMCPTools(t *testing.T) {
 	registrar := &recordingMCPRegistrar{}
-	registerMCPTools(registrar, rootSupport, stubMCPInvoker{}, &fakeDocsModule{}, nil, nil)
+	registerMCPTools(registrar, rootSupport, stubMCPInvoker{}, &fakeDocsModule{}, nil, nil, "")
 
 	want := []string{"list_services", "list_apis", "get_api_parameters", "search_api", "call_api", "search_docs", "fetch_docs"}
 	for _, name := range want {
@@ -82,7 +82,7 @@ func TestRegisterMCPTools(t *testing.T) {
 
 func TestMCPDiscoveryAndCallSchemas(t *testing.T) {
 	registrar := &recordingMCPRegistrar{}
-	registerMCPTools(registrar, rootSupport, stubMCPInvoker{}, &fakeDocsModule{}, nil, nil)
+	registerMCPTools(registrar, rootSupport, stubMCPInvoker{}, &fakeDocsModule{}, nil, nil, "")
 
 	servicesSchema := string(registrar.tools["list_services"].RawInputSchema)
 	if strings.Contains(servicesSchema, "query") || strings.Contains(servicesSchema, "limit") {
@@ -156,7 +156,7 @@ func TestMCPCallAPISchemaEscapesDescription(t *testing.T) {
 func TestMCPCallAPIForwardsExplicitSafetyApproval(t *testing.T) {
 	calls := make(chan recordedMCPCall, 1)
 	registrar := &recordingMCPRegistrar{}
-	registerMCPTools(registrar, rootSupport, recordingMCPInvoker{calls: calls}, &fakeDocsModule{}, nil, nil)
+	registerMCPTools(registrar, rootSupport, recordingMCPInvoker{calls: calls}, &fakeDocsModule{}, nil, nil, "")
 
 	result, err := registrar.handlers["call_api"](context.Background(), &protocol.CallToolRequest{Arguments: map[string]interface{}{
 		"service": "sts", "api": "GetCallerIdentity", "yes": true,
@@ -171,7 +171,7 @@ func TestMCPCallAPIForwardsExplicitSafetyApproval(t *testing.T) {
 
 func TestMCPCallAPIRejectsNonBooleanSafetyApproval(t *testing.T) {
 	registrar := &recordingMCPRegistrar{}
-	registerMCPTools(registrar, rootSupport, stubMCPInvoker{}, &fakeDocsModule{}, nil, nil)
+	registerMCPTools(registrar, rootSupport, stubMCPInvoker{}, &fakeDocsModule{}, nil, nil, "")
 	result, err := registrar.handlers["call_api"](context.Background(), &protocol.CallToolRequest{Arguments: map[string]interface{}{
 		"service": "sts", "api": "GetCallerIdentity", "yes": "true",
 	}})
@@ -187,7 +187,7 @@ func TestMCPCallAPIRejectsNonBooleanSafetyApproval(t *testing.T) {
 func TestMCPCallAPIRegionIsOptionalAndValidated(t *testing.T) {
 	calls := make(chan recordedMCPCall, 2)
 	registrar := &recordingMCPRegistrar{}
-	registerMCPTools(registrar, rootSupport, recordingMCPInvoker{calls: calls}, &fakeDocsModule{}, nil, nil)
+	registerMCPTools(registrar, rootSupport, recordingMCPInvoker{calls: calls}, &fakeDocsModule{}, nil, nil, "")
 	handler := registrar.handlers["call_api"]
 
 	for _, test := range []struct {
@@ -223,7 +223,7 @@ func TestMCPSearchDocsDefaultsSchemaAndAnnotations(t *testing.T) {
 		Documents: []docs.SearchDocument{{Title: "TOS quick start", URL: "https://www.volcengine.com/docs/6349/74830"}},
 	}}
 	registrar := &recordingMCPRegistrar{}
-	registerMCPTools(registrar, rootSupport, stubMCPInvoker{}, docsModule, nil, nil)
+	registerMCPTools(registrar, rootSupport, stubMCPInvoker{}, docsModule, nil, nil, "")
 
 	tool := registrar.tools["search_docs"]
 	if tool == nil {
@@ -273,7 +273,7 @@ func TestMCPSearchDocsDefaultsSchemaAndAnnotations(t *testing.T) {
 func TestMCPSearchDocsForwardsOptionsAndReturnsToolErrors(t *testing.T) {
 	docsModule := &fakeDocsModule{}
 	registrar := &recordingMCPRegistrar{}
-	registerMCPTools(registrar, rootSupport, stubMCPInvoker{}, docsModule, nil, nil)
+	registerMCPTools(registrar, rootSupport, stubMCPInvoker{}, docsModule, nil, nil, "")
 	handler := registrar.handlers["search_docs"]
 
 	result, err := handler(context.Background(), &protocol.CallToolRequest{Arguments: map[string]interface{}{
@@ -333,7 +333,7 @@ func TestMCPFetchDocsDefaultsSchemaAndAnnotations(t *testing.T) {
 		HasContent:          true,
 	}}
 	registrar := &recordingMCPRegistrar{}
-	registerMCPTools(registrar, rootSupport, stubMCPInvoker{}, docsModule, nil, nil)
+	registerMCPTools(registrar, rootSupport, stubMCPInvoker{}, docsModule, nil, nil, "")
 
 	tool := registrar.tools["fetch_docs"]
 	if tool == nil {
@@ -382,7 +382,7 @@ func TestMCPFetchDocsDefaultsSchemaAndAnnotations(t *testing.T) {
 func TestMCPFetchDocsForwardsOptionsAndReturnsToolErrors(t *testing.T) {
 	docsModule := &fakeDocsModule{}
 	registrar := &recordingMCPRegistrar{}
-	registerMCPTools(registrar, rootSupport, stubMCPInvoker{}, docsModule, nil, nil)
+	registerMCPTools(registrar, rootSupport, stubMCPInvoker{}, docsModule, nil, nil, "")
 	handler := registrar.handlers["fetch_docs"]
 
 	result, err := handler(context.Background(), &protocol.CallToolRequest{Arguments: map[string]interface{}{

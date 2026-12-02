@@ -178,7 +178,7 @@ func TestMCPSearchAPIReturnsFiveFieldRecords(t *testing.T) {
 		{ServiceCode: "vpc", Action: "NotInThisCLI", Version: "2025-09-01"},
 	}}}
 	registrar := &recordingMCPRegistrar{}
-	registerMCPTools(registrar, rootSupport, stubMCPInvoker{}, &fakeDocsModule{}, module, nil)
+	registerMCPTools(registrar, rootSupport, stubMCPInvoker{}, &fakeDocsModule{}, module, nil, "")
 	result, err := registrar.handlers["search_api"](context.Background(), &protocol.CallToolRequest{Name: "search_api", Arguments: map[string]interface{}{
 		"query": "子网", "limit": float64(3), "offset": float64(0),
 	}})
@@ -257,7 +257,7 @@ func (r *fakeScriptRunner) RunScript(_ context.Context, request scriptrun.Reques
 func TestMCPRunScriptToolParsesArgumentsAndFlagsUnsuccessfulRuns(t *testing.T) {
 	runner := &fakeScriptRunner{report: &scriptRunReport{Result: &scriptrun.Result{Status: scriptrun.RunStatusSucceeded, Calls: []scriptrun.JournalEntry{}}}}
 	registrar := &recordingMCPRegistrar{}
-	registerMCPTools(registrar, rootSupport, stubMCPInvoker{}, &fakeDocsModule{}, nil, runner)
+	registerMCPTools(registrar, rootSupport, stubMCPInvoker{}, &fakeDocsModule{}, nil, runner, "")
 	tool := registrar.tools["run_script"]
 	if tool == nil || tool.Annotations == nil || !*tool.Annotations.DestructiveHint || *tool.Annotations.ReadOnlyHint || !strings.Contains(tool.Description, "not a sandbox") {
 		t.Fatalf("run_script tool = %#v", tool)
@@ -288,7 +288,7 @@ func TestMCPRunScriptToolParsesArgumentsAndFlagsUnsuccessfulRuns(t *testing.T) {
 func TestMCPDiscoveryPrefersSearchAPIWithListFallback(t *testing.T) {
 	module := &fakeAPISearchModule{}
 	registrar := &recordingMCPRegistrar{}
-	registerMCPTools(registrar, rootSupport, stubMCPInvoker{}, &fakeDocsModule{}, module, nil)
+	registerMCPTools(registrar, rootSupport, stubMCPInvoker{}, &fakeDocsModule{}, module, nil, "")
 	if registrar.order[0] != "search_api" {
 		t.Fatalf("tool order = %v, want search_api first", registrar.order)
 	}

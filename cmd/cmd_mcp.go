@@ -60,6 +60,7 @@ type mcpCommandOptions struct {
 	FeishuAppSecret      string
 	FeishuCardEncryptKey string
 	RequesterHeader      string
+	RequesterMetaKey     string
 	RedisAddr            string
 	RedisPassword        string
 	RedisDB              int
@@ -198,6 +199,7 @@ func newMCPCommand() *cobra.Command {
 	command.Flags().StringVar(&options.FeishuAppSecret, "feishu-app-secret", "", tr("Feishu app secret for strong confirmation (prefer VOLCENGINE_MCP_FEISHU_APP_SECRET)"))
 	command.Flags().StringVar(&options.FeishuCardEncryptKey, "feishu-card-encrypt-key", "", tr("Feishu card callback encrypt key (prefer VOLCENGINE_MCP_FEISHU_CARD_ENCRYPT_KEY)"))
 	command.Flags().StringVar(&options.RequesterHeader, "requester-header", defaultMCPRequesterHeader, tr("HTTP header carrying the requester identity"))
+	command.Flags().StringVar(&options.RequesterMetaKey, "requester-meta-key", defaultMCPRequesterMetaKey, tr("tools/call _meta key carrying the requester identity (takes precedence over the header)"))
 	command.Flags().StringVar(&options.RedisAddr, "redis-addr", "", tr("Redis address for strong confirmation state"))
 	command.Flags().StringVar(&options.RedisPassword, "redis-password", "", tr("Redis password (prefer VOLCENGINE_MCP_REDIS_PASSWORD)"))
 	command.Flags().IntVar(&options.RedisDB, "redis-db", 0, tr("Redis database number"))
@@ -223,6 +225,8 @@ type mcpToolDependencies struct {
 	// feishuCallback serves the Feishu card callback when strong
 	// confirmation is enabled.
 	feishuCallback http.Handler
+	// requesterMetaKey is the tools/call _meta key holding the requester.
+	requesterMetaKey string
 }
 
 func runMCP(parent context.Context, options mcpCommandOptions) error {
@@ -281,7 +285,7 @@ func runMCP(parent context.Context, options mcpCommandOptions) error {
 }
 
 func newMCPToolDependencies(ctx context.Context, options mcpCommandOptions, invoker *volcengineMCPInvoker) (mcpToolDependencies, error) {
-	dependencies := mcpToolDependencies{search: apisearch.New(clientUserAgent(os.LookupEnv))}
+	dependencies := mcpToolDependencies{search: apisearch.New(clientUserAgent(os.LookupEnv)), requesterMetaKey: options.RequesterMetaKey}
 	if !options.EnableRunScript {
 		return dependencies, nil
 	}
@@ -500,7 +504,7 @@ func newMCPServer(serverTransport transport.ServerTransport, invoker mcpAPIInvok
 	if err != nil {
 		return nil, err
 	}
-	registerMCPTools(mcpServerRegistrar{server: mcpServer}, rootSupport, invoker, docs.New(docsUserAgent(os.LookupEnv)), dependencies.search, dependencies.scriptRunner)
+	registerMCPTools(mcpServerRegistrar{server: mcpServer}, rootSupport, invoker, docs.New(docsUserAgent(os.LookupEnv)), dependencies.search, dependencies.scriptRunner, dependencies.requesterMetaKey)
 	return mcpServer, nil
 }
 

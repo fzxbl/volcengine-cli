@@ -12,7 +12,9 @@ import (
 
 const (
 	defaultMCPRequesterHeader = "X-Volcengine-Requester"
-	defaultMCPConfirmTimeout  = 300 * time.Second
+	// defaultMCPRequesterMetaKey is the tools/call _meta key carrying the requester.
+	defaultMCPRequesterMetaKey = "volcengine.com/requester"
+	defaultMCPConfirmTimeout   = 300 * time.Second
 )
 
 // strongConfirmEnabled reports whether all three configuration groups are set:
@@ -72,6 +74,7 @@ func applyStrongConfirmEnvironment(flags *pflag.FlagSet, options *mcpCommandOpti
 		{"feishu-app-secret", "VOLCENGINE_MCP_FEISHU_APP_SECRET", &options.FeishuAppSecret},
 		{"feishu-card-encrypt-key", "VOLCENGINE_MCP_FEISHU_CARD_ENCRYPT_KEY", &options.FeishuCardEncryptKey},
 		{"requester-header", "VOLCENGINE_MCP_REQUESTER_HEADER", &options.RequesterHeader},
+		{"requester-meta-key", "VOLCENGINE_MCP_REQUESTER_META_KEY", &options.RequesterMetaKey},
 		{"redis-addr", "VOLCENGINE_MCP_REDIS_ADDR", &options.RedisAddr},
 		{"redis-password", "VOLCENGINE_MCP_REDIS_PASSWORD", &options.RedisPassword},
 		{"redis-key-prefix", "VOLCENGINE_MCP_REDIS_KEY_PREFIX", &options.RedisKeyPrefix},

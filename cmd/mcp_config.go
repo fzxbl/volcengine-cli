@@ -113,6 +113,14 @@ func mcpRequestMetadataFromContext(ctx context.Context) mcpRequestMetadata {
 	return metadata
 }
 
+// withMCPRequester returns a child context whose request metadata carries
+// requester, keeping any other metadata (such as credentials) intact.
+func withMCPRequester(ctx context.Context, requester string) context.Context {
+	metadata := mcpRequestMetadataFromContext(ctx)
+	metadata.Requester = requester
+	return context.WithValue(ctx, mcpRequestMetadataContextKey{}, metadata)
+}
+
 func resolveMCPTransport(value string, explicitlySet, oauth bool) (string, error) {
 	value = strings.ToLower(strings.TrimSpace(value))
 	if value == "" {

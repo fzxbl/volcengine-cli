@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"strings"
 
 	"github.com/ThinkInAIXYZ/go-mcp/protocol"
 	"github.com/ThinkInAIXYZ/go-mcp/server"
@@ -97,7 +98,11 @@ func newMCPAPISearchResult(result apisearch.SearchResult) mcpAPISearchResult {
 
 // registerMCPTools registers the MCP tools. scriptRunner is nil unless
 // trusted local script execution was explicitly enabled.
-func registerMCPTools(registrar mcpToolRegistrar, support *RootSupport, invoker mcpAPIInvoker, docsModule mcpDocsModule, searchModule mcpAPISearchModule, scriptRunner mcpScriptRunner) {
+func registerMCPTools(registrar mcpToolRegistrar, support *RootSupport, invoker mcpAPIInvoker, docsModule mcpDocsModule, searchModule mcpAPISearchModule, scriptRunner mcpScriptRunner, requesterMetaKey string) {
+	requesterMetaKey = strings.TrimSpace(requesterMetaKey)
+	if requesterMetaKey == "" {
+		requesterMetaKey = defaultMCPRequesterMetaKey
+	}
 	searchAPITool := protocol.NewToolWithRawSchema("search_api", "Start API discovery here. Searches the official public Volcano Engine API catalog (no credentials needed) and returns, per result, only action, service, version, FullContent and score as published by the catalog. Get the parameters this CLI sends with get_api_parameters; call_api uses the CLI's built-in version of the service. Use NextOffset as offset for more results. If the search fails or finds nothing useful, fall back to list_services and list_apis.", json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","description":"Keywords or a natural-language task.","minLength":1,"maxLength":1000},"limit":{"type":"integer","description":"Page size.","minimum":1,"maximum":50,"default":10},"offset":{"type":"integer","description":"Number of records to skip; use NextOffset from the previous page.","minimum":0,"default":0}},"required":["query"],"additionalProperties":false}`))
 	searchAPITool.Annotations = mcpExternalReadOnlyToolAnnotations()
 	registrar.RegisterTool(searchAPITool, func(ctx context.Context, request *protocol.CallToolRequest) (*protocol.CallToolResult, error) {
@@ -190,6 +195,13 @@ func registerMCPTools(registrar mcpToolRegistrar, support *RootSupport, invoker 
 		yes, err := mcpBoolArgument(request.Arguments, "yes")
 		if err != nil {
 			return mcpErrorResult(err), nil
+		}
+		// _meta is the primary requester source; the header-derived requester
+		// already in ctx is the fallback.
+		if requester, ok := request.Meta[requesterMetaKey].(string); ok {
+			if requester = strings.TrimSpace(requester); requester != "" {
+				ctx = withMCPRequester(ctx, requester)
+			}
 		}
 		result, err := invoker.CallAPI(ctx, serviceName, api, region, parameters, yes)
 		if err != nil {
