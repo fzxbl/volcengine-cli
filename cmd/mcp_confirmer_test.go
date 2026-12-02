@@ -37,7 +37,9 @@ func (f *fakeConfirmStore) GetPending(context.Context, string) (pendingRecord, b
 func (f *fakeConfirmStore) Wait(context.Context, string, time.Duration) (confirmDecision, error) {
 	return f.decision, f.waitErr
 }
-func (f *fakeConfirmStore) PublishResult(context.Context, string, confirmDecision) error { return nil }
+func (f *fakeConfirmStore) PublishResult(context.Context, string, confirmDecision) (int64, error) {
+	return 1, nil
+}
 
 type fakeConfirmAuditor struct {
 	mu     sync.Mutex

@@ -18,6 +18,9 @@ type pendingRecord struct {
 	Product   string
 	Action    string
 	Region    string
+	// Params 是发卡时脱敏并截断后的参数摘要，供点击后原地重建「原卡内容」，
+	// 无需把展示字段塞进按钮 value。
+	Params string
 }
 
 type confirmDecision struct {
@@ -29,7 +32,9 @@ type pendingStore interface {
 	CreatePending(ctx context.Context, token string, rec pendingRecord, ttl time.Duration) error
 	GetPending(ctx context.Context, token string) (pendingRecord, bool, error)
 	Wait(ctx context.Context, token string, timeout time.Duration) (confirmDecision, error)
-	PublishResult(ctx context.Context, token string, d confirmDecision) error
+	// PublishResult 投递决策并返回收到通知的在线等待者数量（0 表示没有活跃等待者，
+	// 即决策「未落地」，回调据此显示「已超时」而非谎报已同意/已拒绝）。
+	PublishResult(ctx context.Context, token string, d confirmDecision) (int64, error)
 }
 
 type redisPendingStore struct {
@@ -69,16 +74,19 @@ func (s *redisPendingStore) GetPending(ctx context.Context, token string) (pendi
 }
 
 // PublishResult stores the decision once (SET NX with TTL) and notifies waiters.
-// A repeated call does not overwrite the first decision.
-func (s *redisPendingStore) PublishResult(ctx context.Context, token string, d confirmDecision) error {
+// A repeated call does not overwrite the first decision. It returns the number of
+// subscribers that received the notification: 0 means no live waiter, so the
+// decision did not land (the waiter already timed out) and the caller must not
+// report it as applied.
+func (s *redisPendingStore) PublishResult(ctx context.Context, token string, d confirmDecision) (int64, error) {
 	data, err := json.Marshal(d)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if err := s.client.SetNX(ctx, s.resultKey(token), data, resultKeyTTL).Err(); err != nil {
-		return err
+		return 0, err
 	}
-	return s.client.Publish(ctx, s.channel(token), data).Err()
+	return s.client.Publish(ctx, s.channel(token), data).Result()
 }
 
 // Wait blocks until a decision arrives, the timeout elapses or ctx is done.

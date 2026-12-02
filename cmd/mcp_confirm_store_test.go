@@ -42,7 +42,7 @@ func TestWaitReceivesPublishedApproval(t *testing.T) {
 	}
 	go func() {
 		time.Sleep(200 * time.Millisecond)
-		_ = store.PublishResult(ctx, "tok2", confirmDecision{Approved: true, Operator: "op1"})
+		_, _ = store.PublishResult(ctx, "tok2", confirmDecision{Approved: true, Operator: "op1"})
 	}()
 	d, err := store.Wait(ctx, "tok2", 5*time.Second)
 	if err != nil || !d.Approved || d.Operator != "op1" {
@@ -53,7 +53,7 @@ func TestWaitReceivesPublishedApproval(t *testing.T) {
 func TestWaitRaceResultBeforeSubscribe(t *testing.T) {
 	store, _ := newTestPendingStore(t)
 	ctx := context.Background()
-	if err := store.PublishResult(ctx, "tok3", confirmDecision{Approved: true, Operator: "early"}); err != nil {
+	if _, err := store.PublishResult(ctx, "tok3", confirmDecision{Approved: true, Operator: "early"}); err != nil {
 		t.Fatal(err)
 	}
 	d, err := store.Wait(ctx, "tok3", 2*time.Second)
@@ -65,8 +65,8 @@ func TestWaitRaceResultBeforeSubscribe(t *testing.T) {
 func TestPublishResultIsOneShot(t *testing.T) {
 	store, _ := newTestPendingStore(t)
 	ctx := context.Background()
-	_ = store.PublishResult(ctx, "tok5", confirmDecision{Approved: false, Operator: "first"})
-	_ = store.PublishResult(ctx, "tok5", confirmDecision{Approved: true, Operator: "second"})
+	_, _ = store.PublishResult(ctx, "tok5", confirmDecision{Approved: false, Operator: "first"})
+	_, _ = store.PublishResult(ctx, "tok5", confirmDecision{Approved: true, Operator: "second"})
 	d, err := store.Wait(ctx, "tok5", time.Second)
 	if err != nil || d.Approved || d.Operator != "first" {
 		t.Fatalf("d=%+v err=%v", d, err)
@@ -107,8 +107,8 @@ func TestWaitLiveWaiterFirstDecisionWins(t *testing.T) {
 		out <- res{d, err}
 	}()
 	time.Sleep(300 * time.Millisecond) // let Wait block in select
-	_ = store.PublishResult(ctx, "tok7", confirmDecision{Approved: false, Operator: "first"})
-	_ = store.PublishResult(ctx, "tok7", confirmDecision{Approved: true, Operator: "second"})
+	_, _ = store.PublishResult(ctx, "tok7", confirmDecision{Approved: false, Operator: "first"})
+	_, _ = store.PublishResult(ctx, "tok7", confirmDecision{Approved: true, Operator: "second"})
 	r := <-out
 	if r.err != nil || r.d.Approved || r.d.Operator != "first" {
 		t.Fatalf("d=%+v err=%v", r.d, r.err)

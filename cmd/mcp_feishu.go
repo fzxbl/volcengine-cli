@@ -3,8 +3,11 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -115,6 +118,28 @@ func paramsSummary(params map[string]interface{}) string {
 	return truncateDebugString(redactSensitiveText(string(b)), feishuParamsSummaryMax)
 }
 
+// confirmCardTitle 是待确认卡与结果卡共用的标题。
+const confirmCardTitle = "操作确认"
+
+// cardHeader 构造卡片标题栏，template 决定配色（red 待确认 / green 已同意 / red 已拒绝 / grey 已超时）。
+func cardHeader(template string) map[string]interface{} {
+	return map[string]interface{}{
+		"title":    map[string]interface{}{"tag": "plain_text", "content": confirmCardTitle},
+		"template": template,
+	}
+}
+
+// confirmBodyElements 渲染操作详情（产品/操作/地域/发起人 + 参数），待确认卡与结果卡共用，
+// 保证点击后卡片正文内容不变。参数摘要用 plain_text，避免模型可控的入参注入 lark_md/@ 标记误导审批人。
+func confirmBodyElements(product, action, region, requester, params string) []interface{} {
+	md := fmt.Sprintf("**产品**: %s\n**操作**: %s\n**地域**: %s\n**发起人**: %s",
+		product, action, region, requester)
+	return []interface{}{
+		map[string]interface{}{"tag": "div", "text": map[string]interface{}{"tag": "lark_md", "content": md}},
+		map[string]interface{}{"tag": "div", "text": map[string]interface{}{"tag": "plain_text", "content": "参数: " + params}},
+	}
+}
+
 func buildConfirmCard(token string, op confirmOperation) map[string]interface{} {
 	button := func(text, typ, choice string) map[string]interface{} {
 		return map[string]interface{}{
@@ -124,24 +149,98 @@ func buildConfirmCard(token string, op confirmOperation) map[string]interface{} 
 			"value": map[string]interface{}{"token": token, "action": choice},
 		}
 	}
-	md := fmt.Sprintf("**产品**: %s\n**操作**: %s\n**地域**: %s\n**发起人**: %s",
-		op.Product, op.Action, op.Region, op.Requester)
+	els := append(confirmBodyElements(op.Product, op.Action, op.Region, op.Requester, paramsSummary(op.Params)),
+		map[string]interface{}{"tag": "action", "actions": []interface{}{
+			button("同意", "primary", "approve"),
+			button("拒绝", "danger", "reject"),
+		}})
 	return map[string]interface{}{
-		"config": map[string]interface{}{"update_multi": true},
-		"header": map[string]interface{}{
-			"title":    map[string]interface{}{"tag": "plain_text", "content": "高危操作确认"},
-			"template": "red",
-		},
-		"elements": []interface{}{
-			map[string]interface{}{"tag": "div", "text": map[string]interface{}{"tag": "lark_md", "content": md}},
-			// 参数摘要由模型控制，必须用 plain_text 渲染，避免注入 lark_md/@ 标记误导审批人。
-			map[string]interface{}{"tag": "div", "text": map[string]interface{}{"tag": "plain_text", "content": "参数: " + paramsSummary(op.Params)}},
-			map[string]interface{}{"tag": "action", "actions": []interface{}{
-				button("同意", "primary", "approve"),
-				button("拒绝", "danger", "reject"),
-			}},
-		},
+		"config":   map[string]interface{}{"update_multi": true},
+		"header":   cardHeader("red"),
+		"elements": els,
 	}
+}
+
+// resultMeta 把结果 kind 映射到卡片标题配色、状态文字、按钮样式与 toast 文案。
+var resultMeta = map[string]struct{ template, label, btnType, toast string }{
+	"approved": {"green", "✅ 已同意", "primary", "已同意"},
+	"rejected": {"red", "❌ 已拒绝", "danger", "已拒绝"},
+	"expired":  {"grey", "⏱ 已超时，未执行", "default", "已超时，未执行"},
+}
+
+// buildDecidedCard 构造审批后原地替换的卡片：保留原卡正文（产品/操作/地域/发起人/参数，来自 Redis 待批记录），
+// 底部「同意/拒绝」按钮换成不可点的纯状态按钮（已同意/已拒绝/已超时，未执行），且不带 value，
+// 即便某些客户端忽略 disabled 被点到，也无 token、不触发任何决策。
+// rec 为空（如超时未命中，取不到待批记录）时只渲染标题 + 状态。kind 未知按 expired 处理（fail-safe）。
+func buildDecidedCard(kind string, rec pendingRecord) map[string]interface{} {
+	m, ok := resultMeta[kind]
+	if !ok {
+		m = resultMeta["expired"]
+	}
+	var els []interface{}
+	if rec.Product != "" || rec.Action != "" || rec.Region != "" || rec.Requester != "" || rec.Params != "" {
+		els = append(els, confirmBodyElements(rec.Product, rec.Action, rec.Region, rec.Requester, rec.Params)...)
+	}
+	statusBtn := map[string]interface{}{
+		"tag":      "button",
+		"text":     map[string]interface{}{"tag": "plain_text", "content": m.label},
+		"type":     m.btnType,
+		"disabled": true,
+		"width":    "fill", // 占满卡片宽度
+	}
+	els = append(els, map[string]interface{}{
+		"tag": "action", "layout": "fill", "actions": []interface{}{statusBtn},
+	})
+	return map[string]interface{}{
+		"config":   map[string]interface{}{"update_multi": true},
+		"header":   cardHeader(m.template),
+		"elements": els,
+	}
+}
+
+// cardCallbackResponse 把结果卡包成飞书「卡片回传交互」的响应体
+// {"toast":{...},"card":{"type":"raw","data":<卡片>}}，飞书据此把被点击的卡片原地替换，并作为 ack（否则会反复重投）。
+// toast 文案随 kind 变化（超时弹「已超时，未执行」而非恒为「已处理」，避免误导点击人）。
+func cardCallbackResponse(kind string, card map[string]interface{}) ([]byte, error) {
+	m, ok := resultMeta[kind]
+	if !ok {
+		m = resultMeta["expired"]
+	}
+	return json.Marshal(map[string]interface{}{
+		"toast": map[string]interface{}{"type": "info", "content": m.toast},
+		"card":  map[string]interface{}{"type": "raw", "data": card},
+	})
+}
+
+// feishuDecrypt 解飞书加密回调的 {"encrypt":...}：base64 解码后用 key=sha256(encryptKey) 的
+// AES-256-CBC 解密，前 16 字节为 IV，其余密文须为块整数倍，末尾 PKCS7 填充。返回明文 JSON。
+// 做完整 PKCS7 校验（末 n 字节须都等于 n），任何不合法一律报错、拒绝继续。
+func feishuDecrypt(encrypt, key string) (string, error) {
+	buf, err := base64.StdEncoding.DecodeString(encrypt)
+	if err != nil {
+		return "", fmt.Errorf("base64 解码: %w", err)
+	}
+	if len(buf) <= aes.BlockSize || (len(buf)-aes.BlockSize)%aes.BlockSize != 0 {
+		return "", fmt.Errorf("密文长度非法: %d", len(buf))
+	}
+	sum := sha256.Sum256([]byte(key))
+	block, err := aes.NewCipher(sum[:])
+	if err != nil {
+		return "", err
+	}
+	iv, data := buf[:aes.BlockSize], buf[aes.BlockSize:]
+	cipher.NewCBCDecrypter(block, iv).CryptBlocks(data, data)
+	// 去 PKCS7 填充，完整校验末 n 字节都等于 n（防越界/伪造）。
+	n := int(data[len(data)-1])
+	if n <= 0 || n > aes.BlockSize || n > len(data) {
+		return "", fmt.Errorf("PKCS7 填充非法")
+	}
+	for _, b := range data[len(data)-n:] {
+		if int(b) != n {
+			return "", fmt.Errorf("PKCS7 填充非法")
+		}
+	}
+	return string(data[:len(data)-n]), nil
 }
 
 // SendConfirmCard 向 openID 发送带同意/拒绝按钮的交互卡片，按钮 value 携带 token 与选择。
