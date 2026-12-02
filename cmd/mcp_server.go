@@ -199,7 +199,7 @@ func registerMCPTools(registrar mcpToolRegistrar, support *RootSupport, invoker 
 		// _meta is the primary requester source; the header-derived requester
 		// already in ctx is the fallback.
 		if requester, ok := request.Meta[requesterMetaKey].(string); ok {
-			if requester = strings.TrimSpace(requester); requester != "" {
+			if requester = strings.TrimSpace(requester); requester != "" && len(requester) <= mcpRequesterMaxLength {
 				ctx = withMCPRequester(ctx, requester)
 			}
 		}

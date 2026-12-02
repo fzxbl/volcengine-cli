@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/ThinkInAIXYZ/go-mcp/protocol"
@@ -45,6 +46,8 @@ func TestCallAPIRequesterFromMeta(t *testing.T) {
 		{"nil meta falls back", nil, "ou_header"},
 		{"absent key falls back", map[string]interface{}{"other": "x"}, "ou_header"},
 		{"empty falls back", map[string]interface{}{key: "  "}, "ou_header"},
+		{"over-long falls back (not truncated)", map[string]interface{}{key: strings.Repeat("a", 257)}, "ou_header"},
+		{"max length accepted", map[string]interface{}{key: strings.Repeat("a", 256)}, strings.Repeat("a", 256)},
 		{"non-string falls back", map[string]interface{}{key: 42}, "ou_header"},
 	}
 	for _, tt := range tests {
