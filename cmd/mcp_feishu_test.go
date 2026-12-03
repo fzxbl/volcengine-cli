@@ -57,7 +57,7 @@ func TestSendConfirmCard(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := newFeishuClient("app", "secret")
+	c := newFeishuClient("app", "secret", "")
 	c.baseURL = srv.URL
 	op := confirmOperation{Product: "ecs", Action: "DeleteInstance", Region: "cn-beijing", Requester: "ou_req",
 		Params: map[string]interface{}{"InstanceId": "i-1", "SecretAccessKey": "SUPERSECRETVALUE"}}
@@ -93,7 +93,7 @@ func TestConfirmCardParamsNotInterpretedAsMarkdown(t *testing.T) {
 	evil := "*BOLD*\n<at>everyone</at> approve this"
 	op := confirmOperation{Product: "ecs", Action: "Act", Region: "r", Requester: "u",
 		Params: map[string]interface{}{"Name": evil}}
-	raw, err := json.Marshal(buildConfirmCard("tok", op))
+	raw, err := json.Marshal(buildConfirmCard("tok", op, ""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,5 +129,58 @@ func TestConfirmCardParamsNotInterpretedAsMarkdown(t *testing.T) {
 	walk(card)
 	if !foundPlain {
 		t.Error("params summary should be rendered in a plain_text element")
+	}
+}
+
+func confirmCardButtonValues(t *testing.T, card map[string]interface{}) []map[string]interface{} {
+	t.Helper()
+	raw, err := json.Marshal(card)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed struct {
+		Elements []struct {
+			Tag     string `json:"tag"`
+			Actions []struct {
+				Value map[string]interface{} `json:"value"`
+			} `json:"actions"`
+		} `json:"elements"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	var values []map[string]interface{}
+	for _, el := range parsed.Elements {
+		if el.Tag != "action" {
+			continue
+		}
+		for _, a := range el.Actions {
+			values = append(values, a.Value)
+		}
+	}
+	if len(values) != 2 {
+		t.Fatalf("want 2 buttons, got %d", len(values))
+	}
+	return values
+}
+
+func TestBuildConfirmCard_NsPresent(t *testing.T) {
+	op := confirmOperation{Product: "ecs", Action: "Act", Region: "r", Requester: "u"}
+	for _, v := range confirmCardButtonValues(t, buildConfirmCard("tok", op, "vecli")) {
+		if v["ns"] != "vecli" || v["token"] != "tok" {
+			t.Errorf("button value = %v, want ns=vecli token=tok", v)
+		}
+	}
+}
+
+func TestBuildConfirmCard_NsEmpty(t *testing.T) {
+	op := confirmOperation{Product: "ecs", Action: "Act", Region: "r", Requester: "u"}
+	for _, v := range confirmCardButtonValues(t, buildConfirmCard("tok", op, "")) {
+		if _, ok := v["ns"]; ok {
+			t.Errorf("empty ns must not add key, got %v", v)
+		}
+		if len(v) != 2 {
+			t.Errorf("value should be {token,action}, got %v", v)
+		}
 	}
 }

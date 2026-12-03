@@ -73,6 +73,7 @@ func applyStrongConfirmEnvironment(flags *pflag.FlagSet, options *mcpCommandOpti
 		{"feishu-app-id", "VOLCENGINE_MCP_FEISHU_APP_ID", &options.FeishuAppID},
 		{"feishu-app-secret", "VOLCENGINE_MCP_FEISHU_APP_SECRET", &options.FeishuAppSecret},
 		{"feishu-card-encrypt-key", "VOLCENGINE_MCP_FEISHU_CARD_ENCRYPT_KEY", &options.FeishuCardEncryptKey},
+		{"feishu-callback-ns", "VOLCENGINE_MCP_FEISHU_CALLBACK_NS", &options.FeishuCallbackNs},
 		{"requester-header", "VOLCENGINE_MCP_REQUESTER_HEADER", &options.RequesterHeader},
 		{"requester-meta-key", "VOLCENGINE_MCP_REQUESTER_META_KEY", &options.RequesterMetaKey},
 		{"redis-addr", "VOLCENGINE_MCP_REDIS_ADDR", &options.RedisAddr},
@@ -126,6 +127,7 @@ func applyStrongConfirmConfig(flags *pflag.FlagSet, options *mcpCommandOptions, 
 		{"redis-addr", "VOLCENGINE_MCP_REDIS_ADDR", m.RedisAddr, &options.RedisAddr},
 		{"redis-key-prefix", "VOLCENGINE_MCP_REDIS_KEY_PREFIX", m.RedisKeyPrefix, &options.RedisKeyPrefix},
 		{"feishu-app-id", "VOLCENGINE_MCP_FEISHU_APP_ID", m.FeishuAppID, &options.FeishuAppID},
+		{"feishu-callback-ns", "VOLCENGINE_MCP_FEISHU_CALLBACK_NS", m.FeishuCallbackNs, &options.FeishuCallbackNs},
 	} {
 		if value := strings.TrimSpace(setting.value); value != "" && unset(setting.flag, setting.environment) {
 			*setting.target = value
@@ -175,7 +177,7 @@ func newStrongConfirmRuntime(o mcpCommandOptions) (*strongConfirmRuntime, error)
 	replica, _ := os.Hostname()
 	return &strongConfirmRuntime{
 		confirmer: &feishuConfirmer{
-			store: store, feishu: newFeishuClient(o.FeishuAppID, o.FeishuAppSecret),
+			store: store, feishu: newFeishuClient(o.FeishuAppID, o.FeishuAppSecret, o.FeishuCallbackNs),
 			auditor: auditor, timeout: o.ConfirmTimeout, replica: replica,
 		},
 		callback: newFeishuCallbackHandler(store, o.FeishuCardEncryptKey, auditor),

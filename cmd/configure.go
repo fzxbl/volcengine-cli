@@ -70,6 +70,7 @@ type MCPConfig struct {
 	RedisKeyPrefix   string `json:"redisKeyPrefix,omitempty"`
 	ConfirmTimeout   string `json:"confirmTimeout,omitempty"` // Go duration string, e.g. "300s"
 	FeishuAppID      string `json:"feishuAppID,omitempty"`
+	FeishuCallbackNs string `json:"feishuCallbackNs,omitempty"`
 }
 
 type Profile struct {

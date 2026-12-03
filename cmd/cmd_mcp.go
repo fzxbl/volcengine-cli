@@ -59,6 +59,7 @@ type mcpCommandOptions struct {
 	FeishuAppID          string
 	FeishuAppSecret      string
 	FeishuCardEncryptKey string
+	FeishuCallbackNs     string
 	RequesterHeader      string
 	RequesterMetaKey     string
 	RedisAddr            string
@@ -201,6 +202,7 @@ func newMCPCommand() *cobra.Command {
 	command.Flags().StringVar(&options.StaticToken, "mcp-token", "", tr("Static Bearer token clients must present (strong confirmation)"))
 	command.Flags().StringVar(&options.FeishuAppID, "feishu-app-id", "", tr("Feishu app ID for strong confirmation"))
 	command.Flags().StringVar(&options.FeishuAppSecret, "feishu-app-secret", "", tr("Feishu app secret for strong confirmation (prefer VOLCENGINE_MCP_FEISHU_APP_SECRET)"))
+	command.Flags().StringVar(&options.FeishuCallbackNs, "feishu-callback-ns", "", tr("Namespace tag written to confirm card value, for routing by an upstream single callback URL"))
 	command.Flags().StringVar(&options.FeishuCardEncryptKey, "feishu-card-encrypt-key", "", tr("Feishu card callback encrypt key (prefer VOLCENGINE_MCP_FEISHU_CARD_ENCRYPT_KEY)"))
 	command.Flags().StringVar(&options.RequesterHeader, "requester-header", defaultMCPRequesterHeader, tr("HTTP header carrying the requester identity"))
 	command.Flags().StringVar(&options.RequesterMetaKey, "requester-meta-key", defaultMCPRequesterMetaKey, tr("tools/call _meta key carrying the requester identity (takes precedence over the header)"))

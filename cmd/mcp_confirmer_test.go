@@ -60,7 +60,7 @@ func newTestFeishu(t *testing.T, status int, sends *int32) *feishuClient {
 		_, _ = w.Write([]byte(`{"code":0}`))
 	}))
 	t.Cleanup(srv.Close)
-	c := newFeishuClient("id", "secret")
+	c := newFeishuClient("id", "secret", "")
 	c.baseURL = srv.URL
 	c.token = "tat"
 	c.expiresAt = time.Now().Add(time.Hour)

@@ -31,6 +31,7 @@ type confirmOperation struct {
 // feishuClient 是最小飞书客户端，仅依赖标准库，并缓存 tenant_access_token。
 type feishuClient struct {
 	appID, appSecret string
+	ns               string // optional callback namespace tag written to card button values
 	baseURL          string
 	http             *http.Client
 
@@ -39,10 +40,11 @@ type feishuClient struct {
 	expiresAt time.Time
 }
 
-func newFeishuClient(appID, appSecret string) *feishuClient {
+func newFeishuClient(appID, appSecret, ns string) *feishuClient {
 	return &feishuClient{
 		appID:     appID,
 		appSecret: appSecret,
+		ns:        ns,
 		baseURL:   feishuDefaultBaseURL,
 		http:      &http.Client{Timeout: 15 * time.Second},
 	}
@@ -140,13 +142,17 @@ func confirmBodyElements(product, action, region, requester, params string) []in
 	}
 }
 
-func buildConfirmCard(token string, op confirmOperation) map[string]interface{} {
+func buildConfirmCard(token string, op confirmOperation, ns string) map[string]interface{} {
 	button := func(text, typ, choice string) map[string]interface{} {
+		value := map[string]interface{}{"token": token, "action": choice}
+		if ns != "" {
+			value["ns"] = ns
+		}
 		return map[string]interface{}{
 			"tag":   "button",
 			"text":  map[string]interface{}{"tag": "plain_text", "content": text},
 			"type":  typ,
-			"value": map[string]interface{}{"token": token, "action": choice},
+			"value": value,
 		}
 	}
 	els := append(confirmBodyElements(op.Product, op.Action, op.Region, op.Requester, paramsSummary(op.Params)),
@@ -249,7 +255,7 @@ func (c *feishuClient) SendConfirmCard(ctx context.Context, openID, token string
 	if err != nil {
 		return err
 	}
-	content, err := json.Marshal(buildConfirmCard(token, op))
+	content, err := json.Marshal(buildConfirmCard(token, op, c.ns))
 	if err != nil {
 		return err
 	}
