@@ -66,6 +66,7 @@ type mcpCommandOptions struct {
 	RedisPassword        string
 	RedisDB              int
 	RedisKeyPrefix       string
+	RedisUsername        string
 	ConfirmTimeout       time.Duration
 }
 
@@ -210,6 +211,7 @@ func newMCPCommand() *cobra.Command {
 	command.Flags().StringVar(&options.RedisPassword, "redis-password", "", tr("Redis password (prefer VOLCENGINE_MCP_REDIS_PASSWORD)"))
 	command.Flags().IntVar(&options.RedisDB, "redis-db", 0, tr("Redis database number"))
 	command.Flags().StringVar(&options.RedisKeyPrefix, "redis-key-prefix", "", tr("Redis key prefix"))
+	command.Flags().StringVar(&options.RedisUsername, "redis-username", "", tr("Redis username (ACL account) for strong confirmation state"))
 	command.Flags().DurationVar(&options.ConfirmTimeout, "confirm-timeout", defaultMCPConfirmTimeout, tr("How long to wait for a confirmation"))
 	command.SetUsageTemplate(mcpUsageTemplate())
 	return command

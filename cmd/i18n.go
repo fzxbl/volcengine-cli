@@ -171,6 +171,7 @@ var simplifiedChineseMessages = map[string]string{
 	"Redis password (prefer VOLCENGINE_MCP_REDIS_PASSWORD)":                                       "Redis 密码（建议使用 VOLCENGINE_MCP_REDIS_PASSWORD）",
 	"Redis database number":                                                                       "Redis 数据库编号",
 	"Redis key prefix":                                                                            "Redis 键前缀",
+	"Redis username (ACL account) for strong confirmation state":                                  "用于保存强确认状态的 Redis 用户名（ACL 账号）",
 	"How long to wait for a confirmation":                                                         "等待确认的最长时间",
 	"Required OAuth scopes":                                                                       "必须具备的 OAuth scope",
 	"Required":                                                                                    "必选",

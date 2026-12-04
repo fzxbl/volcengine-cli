@@ -79,6 +79,7 @@ func applyStrongConfirmEnvironment(flags *pflag.FlagSet, options *mcpCommandOpti
 		{"redis-addr", "VOLCENGINE_MCP_REDIS_ADDR", &options.RedisAddr},
 		{"redis-password", "VOLCENGINE_MCP_REDIS_PASSWORD", &options.RedisPassword},
 		{"redis-key-prefix", "VOLCENGINE_MCP_REDIS_KEY_PREFIX", &options.RedisKeyPrefix},
+		{"redis-username", "VOLCENGINE_MCP_REDIS_USERNAME", &options.RedisUsername},
 	} {
 		if !flags.Changed(setting.flag) {
 			if value := os.Getenv(setting.environment); value != "" {
@@ -126,6 +127,7 @@ func applyStrongConfirmConfig(flags *pflag.FlagSet, options *mcpCommandOptions, 
 		{"requester-header", "VOLCENGINE_MCP_REQUESTER_HEADER", m.RequesterHeader, &options.RequesterHeader},
 		{"redis-addr", "VOLCENGINE_MCP_REDIS_ADDR", m.RedisAddr, &options.RedisAddr},
 		{"redis-key-prefix", "VOLCENGINE_MCP_REDIS_KEY_PREFIX", m.RedisKeyPrefix, &options.RedisKeyPrefix},
+		{"redis-username", "VOLCENGINE_MCP_REDIS_USERNAME", m.RedisUsername, &options.RedisUsername},
 		{"feishu-app-id", "VOLCENGINE_MCP_FEISHU_APP_ID", m.FeishuAppID, &options.FeishuAppID},
 		{"feishu-callback-ns", "VOLCENGINE_MCP_FEISHU_CALLBACK_NS", m.FeishuCallbackNs, &options.FeishuCallbackNs},
 	} {
@@ -167,7 +169,7 @@ func newStrongConfirmRuntime(o mcpCommandOptions) (*strongConfirmRuntime, error)
 	if !strongConfirmEnabled(o) {
 		return nil, nil
 	}
-	client := redis.NewClient(&redis.Options{Addr: o.RedisAddr, Password: o.RedisPassword, DB: o.RedisDB})
+	client := redis.NewClient(&redis.Options{Addr: o.RedisAddr, Username: o.RedisUsername, Password: o.RedisPassword, DB: o.RedisDB})
 	prefix := o.RedisKeyPrefix
 	if prefix != "" && !strings.HasSuffix(prefix, ":") {
 		prefix += ":"

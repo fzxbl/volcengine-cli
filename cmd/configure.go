@@ -68,6 +68,7 @@ type MCPConfig struct {
 	RedisAddr        string `json:"redisAddr,omitempty"`
 	RedisDB          int    `json:"redisDB,omitempty"`
 	RedisKeyPrefix   string `json:"redisKeyPrefix,omitempty"`
+	RedisUsername    string `json:"redisUsername,omitempty"`
 	ConfirmTimeout   string `json:"confirmTimeout,omitempty"` // Go duration string, e.g. "300s"
 	FeishuAppID      string `json:"feishuAppID,omitempty"`
 	FeishuCallbackNs string `json:"feishuCallbackNs,omitempty"`
