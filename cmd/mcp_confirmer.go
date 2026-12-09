@@ -25,6 +25,18 @@ type feishuConfirmer struct {
 	auditor confirmAuditor
 	timeout time.Duration
 	replica string
+	// allowlist restricts who may request a confirmation. nil disables it;
+	// a non-nil set (possibly empty) rejects requesters outside it without
+	// sending a card.
+	allowlist map[string]struct{}
+}
+
+func (c *feishuConfirmer) requesterAllowed(id string) bool {
+	if c.allowlist == nil {
+		return true
+	}
+	_, ok := c.allowlist[id]
+	return ok
 }
 
 // pendingTTLMargin keeps the pending record alive slightly past the wait timeout.
@@ -66,6 +78,10 @@ func (c *feishuConfirmer) Confirm(ctx context.Context, op confirmOperation) (boo
 
 	if op.Requester == "" {
 		return reject("rejected", errors.New("strong confirmation requires a trusted requester identity"))
+	}
+	if !c.requesterAllowed(op.Requester) {
+		ev.EnforcedBy = "allowlist"
+		return reject("rejected", fmt.Errorf("requester %s is not in the strong confirmation allowlist", op.Requester))
 	}
 	token, err := newConfirmToken()
 	if err != nil {

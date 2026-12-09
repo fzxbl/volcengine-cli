@@ -72,6 +72,10 @@ type MCPConfig struct {
 	ConfirmTimeout   string `json:"confirmTimeout,omitempty"` // Go duration string, e.g. "300s"
 	FeishuAppID      string `json:"feishuAppID,omitempty"`
 	FeishuCallbackNs string `json:"feishuCallbackNs,omitempty"`
+	// ConfirmAllowRequesters is the strong-confirm requester allowlist.
+	// Omitted means no allowlist; an empty array rejects every requester.
+	// A pointer keeps an explicit [] from being dropped on save.
+	ConfirmAllowRequesters *[]string `json:"confirmAllowRequesters,omitempty"`
 }
 
 type Profile struct {

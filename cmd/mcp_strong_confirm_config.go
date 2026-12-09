@@ -15,7 +15,42 @@ const (
 	// defaultMCPRequesterMetaKey is the tools/call _meta key carrying the requester.
 	defaultMCPRequesterMetaKey = "volcengine.com/requester"
 	defaultMCPConfirmTimeout   = 300 * time.Second
+
+	confirmAllowRequestersEnvironment = "VOLCENGINE_MCP_CONFIRM_ALLOW_REQUESTERS"
 )
+
+// parseConfirmAllowRequesters splits a comma-separated requester list, trims
+// each entry, skips empty ones and removes duplicates. It never returns nil,
+// so an empty input still enables an (empty) allowlist.
+func parseConfirmAllowRequesters(raw string) []string {
+	ids := []string{}
+	seen := map[string]struct{}{}
+	for _, id := range strings.Split(raw, ",") {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+// requesterAllowlist turns the configured list into a lookup set. nil means
+// the allowlist is off.
+func requesterAllowlist(ids []string) map[string]struct{} {
+	if ids == nil {
+		return nil
+	}
+	set := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		set[id] = struct{}{}
+	}
+	return set
+}
 
 // strongConfirmEnabled reports whether all three configuration groups are set:
 // feishu (app id, app secret, card encrypt key), redis (addr) and static token.
@@ -88,6 +123,13 @@ func applyStrongConfirmEnvironment(flags *pflag.FlagSet, options *mcpCommandOpti
 		}
 		*setting.target = strings.TrimSpace(*setting.target)
 	}
+	if flags.Changed("confirm-allow-requesters") {
+		options.ConfirmAllowRequesters = parseConfirmAllowRequesters(options.confirmAllowRequestersFlag)
+	} else if value, ok := os.LookupEnv(confirmAllowRequestersEnvironment); ok {
+		// Unlike the other settings, a defined but empty variable is meaningful:
+		// it enables an empty allowlist that rejects everyone.
+		options.ConfirmAllowRequesters = parseConfirmAllowRequesters(value)
+	}
 	if !flags.Changed("redis-db") {
 		db, err := environmentIntOrDefault("VOLCENGINE_MCP_REDIS_DB", options.RedisDB)
 		if err != nil {
@@ -135,6 +177,11 @@ func applyStrongConfirmConfig(flags *pflag.FlagSet, options *mcpCommandOptions, 
 			*setting.target = value
 		}
 	}
+	if m.ConfirmAllowRequesters != nil && !flags.Changed("confirm-allow-requesters") {
+		if _, ok := os.LookupEnv(confirmAllowRequestersEnvironment); !ok {
+			options.ConfirmAllowRequesters = parseConfirmAllowRequesters(strings.Join(*m.ConfirmAllowRequesters, ","))
+		}
+	}
 	if m.RedisDB != 0 && unset("redis-db", "VOLCENGINE_MCP_REDIS_DB") {
 		options.RedisDB = m.RedisDB
 	}
@@ -177,10 +224,14 @@ func newStrongConfirmRuntime(o mcpCommandOptions) (*strongConfirmRuntime, error)
 	store := newRedisPendingStore(client, prefix)
 	auditor := newJSONConfirmAuditor(os.Stderr)
 	replica, _ := os.Hostname()
+	allowlist := requesterAllowlist(o.ConfirmAllowRequesters)
+	if allowlist != nil && len(allowlist) == 0 {
+		fmt.Fprintln(os.Stderr, "WARNING: strong confirmation requester allowlist is empty; every call that needs confirmation will be rejected")
+	}
 	return &strongConfirmRuntime{
 		confirmer: &feishuConfirmer{
 			store: store, feishu: newFeishuClient(o.FeishuAppID, o.FeishuAppSecret, o.FeishuCallbackNs),
-			auditor: auditor, timeout: o.ConfirmTimeout, replica: replica,
+			auditor: auditor, timeout: o.ConfirmTimeout, replica: replica, allowlist: allowlist,
 		},
 		callback: newFeishuCallbackHandler(store, o.FeishuCardEncryptKey, auditor),
 		redis:    client,

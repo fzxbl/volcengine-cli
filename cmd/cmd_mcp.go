@@ -68,6 +68,12 @@ type mcpCommandOptions struct {
 	RedisKeyPrefix       string
 	RedisUsername        string
 	ConfirmTimeout       time.Duration
+	// ConfirmAllowRequesters is the requester allowlist for strong
+	// confirmation. nil means no allowlist; a non-nil empty slice rejects
+	// every call that would need a confirmation card.
+	ConfirmAllowRequesters []string
+	// confirmAllowRequestersFlag is the raw --confirm-allow-requesters value.
+	confirmAllowRequestersFlag string
 }
 
 func init() {
@@ -213,6 +219,7 @@ func newMCPCommand() *cobra.Command {
 	command.Flags().StringVar(&options.RedisKeyPrefix, "redis-key-prefix", "", tr("Redis key prefix"))
 	command.Flags().StringVar(&options.RedisUsername, "redis-username", "", tr("Redis username (ACL account) for strong confirmation state"))
 	command.Flags().DurationVar(&options.ConfirmTimeout, "confirm-timeout", defaultMCPConfirmTimeout, tr("How long to wait for a confirmation"))
+	command.Flags().StringVar(&options.confirmAllowRequestersFlag, "confirm-allow-requesters", "", tr("Requester IDs allowed to get a confirmation card (comma-separated; empty rejects all)"))
 	command.SetUsageTemplate(mcpUsageTemplate())
 	return command
 }

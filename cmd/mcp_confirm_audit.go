@@ -10,15 +10,18 @@ import (
 // confirmAuditEvent is one strong-confirmation decision record.
 // Decision is one of "approved", "rejected", "timeout" (written verbatim).
 type confirmAuditEvent struct {
-	Token        string    `json:"token"`
-	Requester    string    `json:"requester"`
-	Operator     string    `json:"operator"`
-	Product      string    `json:"product"`
-	Action       string    `json:"action"`
-	Region       string    `json:"region"`
-	Decision     string    `json:"decision"`
-	Replica      string    `json:"replica"`
-	APIError     string    `json:"api_error"`
+	Token     string `json:"token"`
+	Requester string `json:"requester"`
+	Operator  string `json:"operator"`
+	Product   string `json:"product"`
+	Action    string `json:"action"`
+	Region    string `json:"region"`
+	Decision  string `json:"decision"`
+	Replica   string `json:"replica"`
+	APIError  string `json:"api_error"`
+	// EnforcedBy is "allowlist" when the requester allowlist rejected the
+	// call before a card was sent; empty otherwise.
+	EnforcedBy   string    `json:"enforced_by,omitempty"`
 	ParamsDigest string    `json:"params_digest"`
 	RequestedAt  time.Time `json:"requested_at"`
 	DecidedAt    time.Time `json:"decided_at"`
