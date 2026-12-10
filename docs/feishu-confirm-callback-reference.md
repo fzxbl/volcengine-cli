@@ -116,6 +116,9 @@ mcp-toolify 用的是 工具/命中规则/发起人/参数——**按本仓库�
 ### 4.1 待确认卡（发卡时）
 - `header`：标题「操作确认」，`template: "red"`。
 - 正文 `div`（`lark_md`）：产品/操作/地域/发起人。
+- 调用目的 `div`（可选）：tools/call 的 `_meta.purpose` 非空时，在参数前加一行 `plain_text`
+  「调用目的（模型自述）: …」（≤ 300 字节）。同样由模型控制，**必须 `plain_text`**；它随 Redis 待批记录保存，
+  结果卡原样保留，确认审计事件带 `purpose` 字段。只供审批人参考，不参与任何放行判断。
 - 参数 `div`：**必须 `plain_text`**（参数由模型/调用方控制，用 lark_md 会让注入的 `@`、链接误导审批人）。
 - `action`：两个 `button`——「同意」(`type: primary`)、「拒绝」(`type: danger`)，
   `value = {"token": <业务token>, "action": "approve"/"reject"}`。

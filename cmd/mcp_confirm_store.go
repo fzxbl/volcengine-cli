@@ -21,6 +21,8 @@ type pendingRecord struct {
 	// Params 是发卡时脱敏并截断后的参数摘要，供点击后原地重建「原卡内容」，
 	// 无需把展示字段塞进按钮 value。
 	Params string
+	// Purpose 是发卡时截断后的调用目的，供结果卡原样重建；旧记录没有该字段。
+	Purpose string `json:",omitempty"`
 }
 
 type confirmDecision struct {

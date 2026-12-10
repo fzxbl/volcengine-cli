@@ -62,6 +62,7 @@ func (c *feishuConfirmer) Confirm(ctx context.Context, op confirmOperation) (boo
 		Product:      op.Product,
 		Action:       op.Action,
 		Region:       op.Region,
+		Purpose:      op.Purpose,
 		Replica:      c.replica,
 		ParamsDigest: paramsDigest(op.Params),
 		RequestedAt:  time.Now(),
@@ -91,7 +92,7 @@ func (c *feishuConfirmer) Confirm(ctx context.Context, op confirmOperation) (boo
 
 	rec := pendingRecord{
 		Requester: op.Requester, Product: op.Product, Action: op.Action, Region: op.Region,
-		Params: paramsSummary(op.Params),
+		Params: paramsSummary(op.Params), Purpose: clipPurpose(op.Purpose),
 	}
 	if err := c.store.CreatePending(ctx, token, rec, c.timeout+pendingTTLMargin); err != nil {
 		return reject("rejected", fmt.Errorf("create pending confirmation: %w", err))

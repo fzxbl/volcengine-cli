@@ -203,6 +203,9 @@ func registerMCPTools(registrar mcpToolRegistrar, support *RootSupport, invoker 
 				ctx = withMCPRequester(ctx, requester)
 			}
 		}
+		if purpose := mcpPurposeFromMeta(request.Meta); purpose != "" {
+			ctx = withMCPPurpose(ctx, purpose)
+		}
 		result, err := invoker.CallAPI(ctx, serviceName, api, region, parameters, yes)
 		if err != nil {
 			return mcpErrorResult(err), nil

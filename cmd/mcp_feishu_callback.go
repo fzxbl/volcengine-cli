@@ -183,6 +183,7 @@ func newFeishuCallbackHandler(store pendingStore, encryptKey string, auditor con
 				Product:   rec.Product,
 				Action:    rec.Action,
 				Region:    rec.Region,
+				Purpose:   rec.Purpose,
 				Decision:  decision,
 				DecidedAt: time.Now(),
 			})

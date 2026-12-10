@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 const mcpRequesterMaxLength = 256
@@ -35,6 +36,11 @@ type mcpRequestMetadata struct {
 	// Requester is the trusted upstream-supplied requester identity (e.g. a
 	// feishu open_id). It is default-trusted and empty when absent or invalid.
 	Requester string
+	// Purpose is the caller's self-reported reason for the call, read from
+	// tools/call _meta.purpose. It is written by the model and unverified:
+	// it is shown to approvers and recorded in audit events, never used for
+	// any authorization decision.
+	Purpose string
 }
 
 type mcpRequestMetadataContextKey struct{}
@@ -118,6 +124,36 @@ func mcpRequestMetadataFromContext(ctx context.Context) mcpRequestMetadata {
 func withMCPRequester(ctx context.Context, requester string) context.Context {
 	metadata := mcpRequestMetadataFromContext(ctx)
 	metadata.Requester = requester
+	return context.WithValue(ctx, mcpRequestMetadataContextKey{}, metadata)
+}
+
+// mcpPurposeMetaKey is the tools/call _meta key carrying the call purpose.
+const mcpPurposeMetaKey = "purpose"
+
+// mcpPurposeMaxBytes caps the stored purpose; longer values are truncated on
+// a UTF-8 boundary.
+const mcpPurposeMaxBytes = 1024
+
+// mcpPurposeFromMeta returns the trimmed, length-capped _meta.purpose, or ""
+// when it is absent, not a string, or blank.
+func mcpPurposeFromMeta(meta map[string]interface{}) string {
+	s, _ := meta[mcpPurposeMetaKey].(string)
+	s = strings.TrimSpace(s)
+	if len(s) <= mcpPurposeMaxBytes {
+		return s
+	}
+	cut := mcpPurposeMaxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
+// withMCPPurpose returns a child context whose request metadata carries
+// purpose, keeping the other metadata intact.
+func withMCPPurpose(ctx context.Context, purpose string) context.Context {
+	metadata := mcpRequestMetadataFromContext(ctx)
+	metadata.Purpose = purpose
 	return context.WithValue(ctx, mcpRequestMetadataContextKey{}, metadata)
 }
 

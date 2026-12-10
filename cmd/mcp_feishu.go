@@ -13,8 +13,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -25,7 +27,9 @@ const (
 // confirmOperation 描述待用户确认的一次高危操作。
 type confirmOperation struct {
 	Product, Action, Region, Requester string
-	Params                             map[string]interface{}
+	// Purpose 是 _meta.purpose 里模型自述的调用目的（未经校验），只供审批人参考与审计。
+	Purpose string
+	Params  map[string]interface{}
 }
 
 // feishuClient 是最小飞书客户端，仅依赖标准库，并缓存 tenant_access_token。
@@ -131,15 +135,35 @@ func cardHeader(template string) map[string]interface{} {
 	}
 }
 
-// confirmBodyElements 渲染操作详情（产品/操作/地域/发起人 + 参数），待确认卡与结果卡共用，
-// 保证点击后卡片正文内容不变。参数摘要用 plain_text，避免模型可控的入参注入 lark_md/@ 标记误导审批人。
-func confirmBodyElements(product, action, region, requester, params string) []interface{} {
+// confirmPurposeMax 是卡片上调用目的的展示上限（字节）。
+const confirmPurposeMax = 300
+
+// clipPurpose 去空白并截断调用目的，发卡与待批记录共用，保证结果卡与原卡一致。
+func clipPurpose(purpose string) string {
+	s := strings.TrimSpace(purpose)
+	if len(s) <= confirmPurposeMax {
+		return s
+	}
+	cut := confirmPurposeMax
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "…"
+}
+
+// confirmBodyElements 渲染操作详情（产品/操作/地域/发起人 + 可选调用目的 + 参数），待确认卡与结果卡共用，
+// 保证点击后卡片正文内容不变。参数摘要与调用目的都用 plain_text，避免模型可控的内容注入 lark_md/@ 标记误导审批人。
+// purpose 为空时省略该行。
+func confirmBodyElements(product, action, region, requester, purpose, params string) []interface{} {
 	md := fmt.Sprintf("**产品**: %s\n**操作**: %s\n**地域**: %s\n**发起人**: %s",
 		product, action, region, requester)
-	return []interface{}{
+	els := []interface{}{
 		map[string]interface{}{"tag": "div", "text": map[string]interface{}{"tag": "lark_md", "content": md}},
-		map[string]interface{}{"tag": "div", "text": map[string]interface{}{"tag": "plain_text", "content": "参数: " + params}},
 	}
+	if purpose != "" {
+		els = append(els, map[string]interface{}{"tag": "div", "text": map[string]interface{}{"tag": "plain_text", "content": "调用目的（模型自述）: " + purpose}})
+	}
+	return append(els, map[string]interface{}{"tag": "div", "text": map[string]interface{}{"tag": "plain_text", "content": "参数: " + params}})
 }
 
 func buildConfirmCard(token string, op confirmOperation, ns string) map[string]interface{} {
@@ -155,7 +179,7 @@ func buildConfirmCard(token string, op confirmOperation, ns string) map[string]i
 			"value": value,
 		}
 	}
-	els := append(confirmBodyElements(op.Product, op.Action, op.Region, op.Requester, paramsSummary(op.Params)),
+	els := append(confirmBodyElements(op.Product, op.Action, op.Region, op.Requester, clipPurpose(op.Purpose), paramsSummary(op.Params)),
 		map[string]interface{}{"tag": "action", "actions": []interface{}{
 			button("同意", "primary", "approve"),
 			button("拒绝", "danger", "reject"),
@@ -184,8 +208,8 @@ func buildDecidedCard(kind string, rec pendingRecord) map[string]interface{} {
 		m = resultMeta["expired"]
 	}
 	var els []interface{}
-	if rec.Product != "" || rec.Action != "" || rec.Region != "" || rec.Requester != "" || rec.Params != "" {
-		els = append(els, confirmBodyElements(rec.Product, rec.Action, rec.Region, rec.Requester, rec.Params)...)
+	if rec.Product != "" || rec.Action != "" || rec.Region != "" || rec.Requester != "" || rec.Params != "" || rec.Purpose != "" {
+		els = append(els, confirmBodyElements(rec.Product, rec.Action, rec.Region, rec.Requester, rec.Purpose, rec.Params)...)
 	}
 	statusBtn := map[string]interface{}{
 		"tag":      "button",

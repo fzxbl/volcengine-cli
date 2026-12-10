@@ -23,11 +23,13 @@ func (i *volcengineMCPInvoker) enforceMCPSafety(ctx context.Context, policy *saf
 		if i.confirmer == nil {
 			return enforceGivenSafetyPolicy(policy, product, action, yes, false, retry, denied)
 		}
+		metadata := mcpRequestMetadataFromContext(ctx)
 		approved, err := i.confirmer.Confirm(ctx, confirmOperation{
 			Product:   product,
 			Action:    action,
 			Region:    region,
-			Requester: mcpRequestMetadataFromContext(ctx).Requester,
+			Requester: metadata.Requester,
+			Purpose:   metadata.Purpose,
 			Params:    params,
 		})
 		if err != nil {

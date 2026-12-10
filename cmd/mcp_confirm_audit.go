@@ -21,7 +21,10 @@ type confirmAuditEvent struct {
 	APIError  string `json:"api_error"`
 	// EnforcedBy is "allowlist" when the requester allowlist rejected the
 	// call before a card was sent; empty otherwise.
-	EnforcedBy   string    `json:"enforced_by,omitempty"`
+	EnforcedBy string `json:"enforced_by,omitempty"`
+	// Purpose is the model's self-reported reason from _meta.purpose
+	// (unverified); empty when the caller sent none.
+	Purpose      string    `json:"purpose,omitempty"`
 	ParamsDigest string    `json:"params_digest"`
 	RequestedAt  time.Time `json:"requested_at"`
 	DecidedAt    time.Time `json:"decided_at"`
