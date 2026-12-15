@@ -14,10 +14,11 @@ import (
 const resultKeyTTL = 10 * time.Minute
 
 type pendingRecord struct {
-	Requester string
-	Product   string
-	Action    string
-	Region    string
+	DeviceLogin bool `json:",omitempty"`
+	Requester   string
+	Product     string
+	Action      string
+	Region      string
 	// Params 是发卡时脱敏并截断后的参数摘要，供点击后原地重建「原卡内容」，
 	// 无需把展示字段塞进按钮 value。
 	Params string
@@ -95,6 +96,12 @@ func (s *redisPendingStore) PublishResult(ctx context.Context, token string, d c
 // It subscribes before reading the result key so a result published earlier is not missed.
 // Timeout and cancellation fail closed (Approved=false with an error).
 func (s *redisPendingStore) Wait(ctx context.Context, token string, timeout time.Duration) (confirmDecision, error) {
+	return s.waitAfterSubscribe(ctx, token, timeout, nil)
+}
+
+// Register the waiter before delivering a login card. An immediate click must
+// not be reported as expired while the message send is still in flight.
+func (s *redisPendingStore) waitAfterSubscribe(ctx context.Context, token string, timeout time.Duration, send func() error) (confirmDecision, error) {
 	sub := s.client.Subscribe(ctx, s.channel(token))
 	defer sub.Close()
 	// Block until the SUBSCRIBE is confirmed by the server.
@@ -105,6 +112,11 @@ func (s *redisPendingStore) Wait(ctx context.Context, token string, timeout time
 		return confirmDecision{}, fmt.Errorf("subscribe confirmation channel: %w", err)
 	}
 
+	if send != nil {
+		if err := send(); err != nil {
+			return confirmDecision{}, err
+		}
+	}
 	// Subscribed: now a result published before the subscription is found via the key.
 	data, err := s.client.Get(ctx, s.resultKey(token)).Bytes()
 	if err == nil {

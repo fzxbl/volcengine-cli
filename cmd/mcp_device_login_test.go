@@ -32,7 +32,7 @@ func TestMCPDeviceLoginIsolation(t *testing.T) {
 		switch r.URL.Path {
 		case consoleDeviceAuthorizationPath:
 			n := atomic.AddInt32(&starts, 1)
-			fmt.Fprintf(w, `{"device_code":"private-%d","user_code":"human-%d","verification_uri":"https://example.org/login","expires_in":120,"interval":1}`, n, n)
+			fmt.Fprintf(w, `{"device_code":"private-%d","user_code":"human-%d","verification_uri":"https://signin.volcengine.com/authorize/oauth/device?trace_id=sample","expires_in":120,"interval":1}`, n, n)
 		case "/open-apis/auth/v3/tenant_access_token/internal":
 			fmt.Fprint(w, `{"tenant_access_token":"test","expire":3600}`)
 		case "/open-apis/im/v1/messages":
@@ -43,7 +43,11 @@ func TestMCPDeviceLoginIsolation(t *testing.T) {
 			delivered <- msg
 			fmt.Fprint(w, `{"code":0}`)
 		case consoleTokenPath:
-			atomic.AddInt32(&polls, 1)
+			if atomic.AddInt32(&polls, 1) == 1 {
+				w.WriteHeader(400)
+				fmt.Fprint(w, `{"error":"authorization_pending"}`)
+				return
+			}
 			code := r.FormValue("device_code")
 			if code == "private-3" {
 				w.WriteHeader(400)
@@ -74,7 +78,7 @@ func TestMCPDeviceLoginIsolation(t *testing.T) {
 	replica := func() *volcengineMCPInvoker {
 		db := redis.NewClient(&redis.Options{Addr: mr.Addr(), MaxRetries: -1})
 		t.Cleanup(func() { db.Close() })
-		d, err := newMCPDeviceLogin(mcpCommandOptions{Transport: mcpTransportStreamableHTTP, ConfirmAllowRequesters: []string{"alice", "bob"}}, db)
+		d, err := newMCPDeviceLogin(mcpCommandOptions{Transport: mcpTransportStreamableHTTP, ConfirmAllowRequesters: []string{"alice", "bob"}}, &strongConfirmRuntime{redis: db, store: newRedisPendingStore(db, "test:"), feishu: newFeishuClient("", "", "vecli")})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -93,34 +97,93 @@ func TestMCPDeviceLoginIsolation(t *testing.T) {
 		return err
 	}
 	for _, id := range []string{"", "mallory"} {
-		if err := call(a, id); err == nil || err == errDevicePending {
+		if err := call(a, id); err == nil {
 			t.Fatal("missing requester check")
 		}
 	}
-	var wg sync.WaitGroup
-	for _, i := range []*volcengineMCPInvoker{a, b, a, b} {
-		wg.Add(1)
-		go func(i *volcengineMCPInvoker) {
-			defer wg.Done()
-			if err := call(i, "alice"); err != errDevicePending && err != errDeviceBusy {
-				t.Errorf("login: %v", err)
+	start := func(id string) <-chan error {
+		done := make(chan error, 1)
+		go func() { done <- call(a, id) }()
+		return done
+	}
+	receive := func(id string, n int, done <-chan error) string {
+		t.Helper()
+		var msg map[string]string
+		select {
+		case msg = <-delivered:
+		case err := <-done:
+			t.Fatalf("returned before feedback: %v", err)
+		case <-time.After(3 * time.Second):
+			t.Fatal("missing card")
+		}
+		var card struct {
+			Elements []struct {
+				Actions []struct {
+					URL   string
+					Value struct{ Token, Action, Ns string }
+					Text  struct{ Content string }
+				}
 			}
-		}(i)
-	}
-	wg.Wait()
-	if err := call(b, "bob"); err != errDevicePending {
-		t.Fatal(err)
-	}
-	if len(delivered) != 2 || starts != 2 || polls != 0 || calls != 0 {
-		t.Fatalf("starts=%d polls=%d calls=%d", starts, polls, calls)
-	}
-	for n, id := range []string{"alice", "bob"} {
-		msg := <-delivered
-		if msg["receive_id"] != id || !strings.Contains(msg["content"], fmt.Sprintf("human-%d", n+1)) || strings.Contains(msg["content"], "private") {
+		}
+		if msg["receive_id"] != id || msg["msg_type"] != "interactive" || strings.Contains(msg["content"], "private") || json.Unmarshal([]byte(msg["content"]), &card) != nil || len(card.Elements) != 3 {
 			t.Fatalf("incorrect delivery: %v", msg)
 		}
+		link := card.Elements[1].Actions[0].URL
+		if link != fmt.Sprintf("https://signin.volcengine.com/authorize/oauth/device?trace_id=sample&user_code=human-%d", n) {
+			t.Fatal(link)
+		}
+		buttons := card.Elements[2].Actions
+		token := buttons[0].Value.Token
+		if token == "" || buttons[1].Value.Token != token || buttons[0].Value.Ns != "vecli" || buttons[1].Value.Ns != "vecli" || buttons[0].Text.Content != "已授权" || buttons[1].Text.Content != "拒绝授权" || buttons[0].Value.Action != "approve" || buttons[1].Value.Action != "reject" {
+			t.Fatal(buttons)
+		}
+		channel := "test:confirm:" + token
+		for until := time.Now().Add(time.Second); mr.PubSubNumSub(channel)[channel] == 0; {
+			if time.Now().After(until) {
+				t.Fatal("call did not wait")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("early return: %v", err)
+		default:
+		}
+		return token
 	}
-	time.Sleep(1100 * time.Millisecond)
+	click := func(token, id, action, want string) {
+		t.Helper()
+		h := newFeishuCallbackHandler(b.deviceLogin.store, cbKey, nil)
+		rr := cbRun(h, cbReq(encBody(t, event2(action, token, id)), ""))
+		if rr.Code != 200 || !strings.Contains(rr.Body.String(), want) || strings.Contains(rr.Body.String(), "user_code") {
+			t.Fatal(rr.Body.String())
+		}
+	}
+	wait := func(done <-chan error) error {
+		t.Helper()
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(5 * time.Second):
+			t.Fatal("call blocked")
+			return nil
+		}
+	}
+	for n, id := range []string{"alice", "bob"} {
+		done := start(id)
+		token := receive(id, n+1, done)
+		if err := call(b, id); err != errDeviceBusy {
+			t.Fatalf("parallel login: %v", err)
+		}
+		if n == 0 && (atomic.LoadInt32(&polls) != 0 || atomic.LoadInt32(&calls) != 0) {
+			t.Fatal("ran before decision")
+		}
+		click(token, id, "approve", "验证授权")
+		if err := wait(done); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var wg sync.WaitGroup
 	for _, i := range []*volcengineMCPInvoker{b, a} {
 		for _, id := range []string{"alice", "bob"} {
 			wg.Add(1)
@@ -133,10 +196,15 @@ func TestMCPDeviceLoginIsolation(t *testing.T) {
 		}
 		wg.Wait()
 	}
-	if calls != 4 || polls != 2 {
+	if calls != 6 || polls != 3 || starts != 2 {
 		t.Fatalf("calls=%d polls=%d", calls, polls)
 	}
-	keys := mr.Keys()
+	var keys []string
+	for _, key := range mr.Keys() {
+		if strings.Contains(key, "device:v1:") {
+			keys = append(keys, key)
+		}
+	}
 	if len(keys) != 2 {
 		t.Fatal(keys)
 	}
@@ -150,21 +218,41 @@ func TestMCPDeviceLoginIsolation(t *testing.T) {
 		t.Fatal("accepted a copied grant")
 	}
 	mr.FastForward(61 * time.Second)
-	if len(mr.Keys()) != 0 {
+	if mr.Exists(keys[0]) || mr.Exists(keys[1]) {
 		t.Fatal("credentials persisted beyond STS expiration")
 	}
-	if err := call(b, "alice"); err != errDevicePending {
+	done := start("alice")
+	click(receive("alice", 3, done), "alice", "approve", "验证授权")
+	if err := wait(done); err == nil || !strings.Contains(err.Error(), "denied") || strings.Contains(err.Error(), "sensitive") {
+		t.Fatalf("denial: %v", err)
+	}
+	done = start("alice")
+	click(receive("alice", 4, done), "alice", "reject", "已拒绝授权")
+	if err := wait(done); err == nil || !strings.Contains(err.Error(), "rejected") {
 		t.Fatal(err)
 	}
-	time.Sleep(1100 * time.Millisecond)
-	if err := call(a, "alice"); err == nil || !strings.Contains(err.Error(), "denied") || strings.Contains(err.Error(), "sensitive") {
-		t.Fatalf("denial: %v", err)
+	done = start("alice")
+	click(receive("alice", 5, done), "mallory", "approve", "已拒绝授权")
+	if err := wait(done); err == nil || !strings.Contains(err.Error(), "rejected") {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	timed := make(chan error, 1)
+	go func() { _, err := a.deviceLogin.authorize(ctx, "alice"); timed <- err }()
+	late := receive("alice", 6, timed)
+	if err := wait(timed); err == nil {
+		t.Fatal("accepted timeout")
+	}
+	click(late, "alice", "approve", "已超时")
+	if polls != 4 || mr.Exists(keys[0]) || mr.Exists(keys[1]) {
+		t.Fatal("unexpected poll or retained lease")
 	}
 	mr.Close()
 	if err := call(a, "bob"); err != errDeviceStore {
 		t.Fatalf("Redis failure: %v", err)
 	}
-	if calls != 5 {
+	if calls != 7 {
 		t.Fatalf("unexpected cloud calls: %d", calls)
 	}
 }

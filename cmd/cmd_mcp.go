@@ -268,7 +268,7 @@ func runMCP(parent context.Context, options mcpCommandOptions) error {
 	if strong != nil {
 		defer strong.close()
 		if options.UserDeviceLogin {
-			invoker.deviceLogin, err = newMCPDeviceLogin(options, strong.redis)
+			invoker.deviceLogin, err = newMCPDeviceLogin(options, strong)
 			if err != nil {
 				return err
 			}

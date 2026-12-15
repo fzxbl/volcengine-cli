@@ -166,7 +166,7 @@ func confirmBodyElements(product, action, region, requester, purpose, params str
 	return append(els, map[string]interface{}{"tag": "div", "text": map[string]interface{}{"tag": "plain_text", "content": "参数: " + params}})
 }
 
-func buildConfirmCard(token string, op confirmOperation, ns string) map[string]interface{} {
+func decisionButtons(token, ns, approve, reject string) map[string]interface{} {
 	button := func(text, typ, choice string) map[string]interface{} {
 		value := map[string]interface{}{"token": token, "action": choice}
 		if ns != "" {
@@ -179,11 +179,31 @@ func buildConfirmCard(token string, op confirmOperation, ns string) map[string]i
 			"value": value,
 		}
 	}
-	els := append(confirmBodyElements(op.Product, op.Action, op.Region, op.Requester, clipPurpose(op.Purpose), paramsSummary(op.Params)),
+	return map[string]interface{}{"tag": "action", "actions": []interface{}{
+		button(approve, "primary", "approve"), button(reject, "danger", "reject"),
+	}}
+}
+
+func deviceLoginCard(template string, elements ...interface{}) map[string]interface{} {
+	return map[string]interface{}{
+		"config":   map[string]interface{}{"update_multi": true, "enable_forward": false},
+		"header":   map[string]interface{}{"template": template, "title": map[string]string{"tag": "plain_text", "content": "火山引擎 MCP 设备授权"}},
+		"elements": elements,
+	}
+}
+
+func buildDeviceLoginCard(token, ns, link string, deadline time.Time) map[string]interface{} {
+	text := fmt.Sprintf("仅在你本人发起调用时授权，请勿转发链接。授权后，MCP 可在临时凭证有效期内以所选云账号的权限调用 API。\n\n请在 %s 前打开链接，核对账号并完成授权，再返回此卡点击「已授权」。验证成功后将继续原调用。", deadline.In(time.FixedZone("CST", 8*3600)).Format("15:04:05（北京时间）"))
+	return deviceLoginCard("blue",
+		map[string]interface{}{"tag": "div", "text": map[string]string{"tag": "plain_text", "content": text}},
 		map[string]interface{}{"tag": "action", "actions": []interface{}{
-			button("同意", "primary", "approve"),
-			button("拒绝", "danger", "reject"),
-		}})
+			map[string]interface{}{"tag": "button", "text": map[string]string{"tag": "plain_text", "content": "前往火山引擎授权"}, "url": link},
+		}},
+		decisionButtons(token, ns, "已授权", "拒绝授权"))
+}
+
+func buildConfirmCard(token string, op confirmOperation, ns string) map[string]interface{} {
+	els := append(confirmBodyElements(op.Product, op.Action, op.Region, op.Requester, clipPurpose(op.Purpose), paramsSummary(op.Params)), decisionButtons(token, ns, "同意", "拒绝"))
 	return map[string]interface{}{
 		"config":   map[string]interface{}{"update_multi": true},
 		"header":   cardHeader("red"),
@@ -193,9 +213,11 @@ func buildConfirmCard(token string, op confirmOperation, ns string) map[string]i
 
 // resultMeta 把结果 kind 映射到卡片标题配色、状态文字、按钮样式与 toast 文案。
 var resultMeta = map[string]struct{ template, label, btnType, toast string }{
-	"approved": {"green", "✅ 已同意", "primary", "已同意"},
-	"rejected": {"red", "❌ 已拒绝", "danger", "已拒绝"},
-	"expired":  {"grey", "⏱ 已超时，未执行", "default", "已超时，未执行"},
+	"login_received": {"blue", "已收到反馈，系统将向火山引擎验证授权。", "default", "已收到授权反馈"},
+	"login_rejected": {"red", "已拒绝授权，未执行调用。", "danger", "已拒绝授权"},
+	"approved":       {"green", "✅ 已同意", "primary", "已同意"},
+	"rejected":       {"red", "❌ 已拒绝", "danger", "已拒绝"},
+	"expired":        {"grey", "⏱ 已超时，未执行", "default", "已超时，未执行"},
 }
 
 // buildDecidedCard 构造审批后原地替换的卡片：保留原卡正文（产品/操作/地域/发起人/参数，来自 Redis 待批记录），
@@ -206,6 +228,9 @@ func buildDecidedCard(kind string, rec pendingRecord) map[string]interface{} {
 	m, ok := resultMeta[kind]
 	if !ok {
 		m = resultMeta["expired"]
+	}
+	if rec.DeviceLogin {
+		return deviceLoginCard(m.template, map[string]interface{}{"tag": "div", "text": map[string]string{"tag": "plain_text", "content": m.label}})
 	}
 	var els []interface{}
 	if rec.Product != "" || rec.Action != "" || rec.Region != "" || rec.Requester != "" || rec.Params != "" || rec.Purpose != "" {

@@ -196,6 +196,14 @@ func newFeishuCallbackHandler(store pendingStore, encryptKey string, auditor con
 // 序列化失败不该发生；决策已投递、不影响放行，退回空响应即可。
 func writeCardCallback(w http.ResponseWriter, kind string, rec pendingRecord) {
 	w.Header().Set("Content-Type", "application/json")
+	if rec.DeviceLogin {
+		switch kind {
+		case "approved":
+			kind = "login_received"
+		case "rejected":
+			kind = "login_rejected"
+		}
+	}
 	body, err := cardCallbackResponse(kind, buildDecidedCard(kind, rec))
 	if err != nil {
 		_, _ = w.Write([]byte("{}"))

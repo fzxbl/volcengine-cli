@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -24,19 +25,16 @@ type mcpDeviceLogin struct {
 	aead    cipher.AEAD
 	console *ConsoleOAuthClient
 	feishu  *feishuClient
+	store   *redisPendingStore
 }
 
-// Only pending device codes or short-lived STS credentials are retained.
+// Device codes stay in the waiting goroutine. Only cache verified STS credentials.
 type deviceGrant struct {
-	Expires    time.Time
-	STS        *STSCredentials
-	DeviceCode string
-	NextPoll   time.Time
-	Interval   time.Duration
-	Failures   int
+	Expires time.Time
+	STS     *STSCredentials
 }
 
-func newMCPDeviceLogin(o mcpCommandOptions, db *redis.Client) (*mcpDeviceLogin, error) {
+func newMCPDeviceLogin(o mcpCommandOptions, runtime *strongConfirmRuntime) (*mcpDeviceLogin, error) {
 	if o.Transport != mcpTransportStreamableHTTP || o.Profile != "" || len(o.ConfirmAllowRequesters) == 0 {
 		return nil, errors.New("--user-device-login requires streamable-http, a nonempty requester allowlist and no explicit profile")
 	}
@@ -53,22 +51,24 @@ func newMCPDeviceLogin(o mcpCommandOptions, db *redis.Client) (*mcpDeviceLogin, 
 		return nil, err
 	}
 	return &mcpDeviceLogin{
-		db:      db,
+		db:      runtime.redis,
 		prefix:  strings.TrimSuffix(o.RedisKeyPrefix, ":") + ":device:v1:" + o.FeishuAppID + ":",
 		allowed: requesterAllowlist(o.ConfirmAllowRequesters),
 		aead:    aead,
 		console: NewConsoleOAuthClient(nil),
-		feishu:  newFeishuClient(o.FeishuAppID, o.FeishuAppSecret, o.FeishuCallbackNs),
+		feishu:  runtime.feishu,
+		store:   runtime.store,
 	}, nil
 }
 
 var (
-	errDeviceStore   = errors.New("device login state unavailable; API call blocked")
-	errDevicePending = errors.New("device login required: ask the user to authorize via their private Feishu message, then retry call_api; do not automatically retry")
-	errDeviceBusy    = errors.New("device login in progress; wait before retrying call_api")
+	errDeviceStore = errors.New("device login state unavailable; API call blocked")
+	errDeviceBusy  = errors.New("device login in progress; wait before retrying call_api")
 )
 
-// Compare-and-swap the same Redis key for both the short work lease and
+const maxDeviceLoginWait = 5 * time.Minute
+
+// Compare-and-swap the same Redis key for both the login lease and
 // the encrypted result. A late worker cannot overwrite a newer login.
 var replaceDeviceState = redis.NewScript(`
 if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
@@ -109,15 +109,9 @@ func (d *mcpDeviceLogin) authorize(ctx context.Context, id string) (*deviceGrant
 		if err != nil || json.Unmarshal(data, &g) != nil {
 			return nil, errDeviceStore
 		}
-		if time.Now().Before(g.Expires) {
-			if g.STS != nil {
-				return &g, nil
-			}
-			if time.Now().Before(g.NextPoll) {
-				return nil, errDevicePending
-			}
-		} else {
-			g = deviceGrant{}
+		// Legacy pending codes have no interactive card. Replace them under CAS.
+		if g.STS != nil && time.Now().Before(g.Expires) {
+			return &g, nil
 		}
 	}
 
@@ -126,7 +120,7 @@ func (d *mcpDeviceLogin) authorize(ctx context.Context, id string) (*deviceGrant
 		return nil, errDeviceStore
 	}
 	lease := "busy:" + token
-	const ttl = 90 * time.Second
+	const ttl = maxDeviceLoginWait + pendingTTLMargin
 	if raw == "" {
 		ok, err := d.db.SetNX(ctx, key, lease, ttl).Result()
 		if err != nil {
@@ -139,16 +133,20 @@ func (d *mcpDeviceLogin) authorize(ctx context.Context, id string) (*deviceGrant
 		return nil, err
 	}
 
-	result := d.advance(ctx, id, &g)
-	if (result != nil && result != errDevicePending) || time.Until(g.Expires) < time.Millisecond {
-		if err := d.replace(ctx, key, lease, "", 0); err != nil {
-			return nil, err
+	// Release even when the MCP client disconnects. CAS protects a newer login.
+	committed := false
+	defer func() {
+		if !committed {
+			cleanup, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = d.replace(cleanup, key, lease, "", 0)
 		}
-		if result == nil || result == errDevicePending {
-			return nil, errors.New("device login expired; retry call_api")
-		}
-		return nil, result
+	}()
+	grant, err := d.login(ctx, id)
+	if err != nil {
+		return nil, err
 	}
+	g = *grant
 	data, err := json.Marshal(g)
 	if err != nil {
 		return nil, errDeviceStore
@@ -161,45 +159,100 @@ func (d *mcpDeviceLogin) authorize(ctx context.Context, id string) (*deviceGrant
 	if err := d.replace(ctx, key, lease, "1"+string(sealed), time.Until(g.Expires)); err != nil {
 		return nil, err
 	}
-	if result != nil {
-		return nil, result
-	}
+	committed = true
 	return &g, nil
 }
 
-// Advance at most one poll per tool retry, without holding an HTTP request
-// open while the user is in the browser. Never surface raw provider errors.
-func (d *mcpDeviceLogin) advance(ctx context.Context, id string, g *deviceGrant) error {
-	now := time.Now()
-	if g.DeviceCode == "" {
-		a, err := d.console.StartDeviceAuthorization(ctx, &ConsoleDeviceAuthorizationRequest{ClientID: ConsoleClientIDCrossDevice, Scope: scopeAllAll, DeviceInfo: consoleDeviceInfo})
-		if err != nil {
-			return errors.New("could not start Volcano Engine device login")
-		}
-		g.DeviceCode = a.DeviceCode
-		g.Expires = now.Add(time.Duration(a.ExpiresIn) * time.Second)
-		g.Interval = newDeviceCodePollControl(a.Interval).interval
-		g.NextPoll = time.Now().Add(g.Interval)
-		msg := fmt.Sprintf("火山引擎 MCP 登录。仅在你本人发起调用时授权，请勿转发。授权后 MCP 可在临时凭证有效期内以你选择的云账号权限调用 API。\n打开 %s\n输入授权码 %s（%d 秒内有效）。完成后请重试原调用。", a.VerificationURI, a.UserCode, a.ExpiresIn)
-		if err := d.feishu.sendMessage(ctx, id, "text", map[string]string{"text": msg}); err != nil {
-			return errors.New("could not deliver device login via Feishu")
-		}
-		return errDevicePending
+func deviceLoginURL(raw, code string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || code == "" {
+		return "", errors.New("invalid device authorization URL")
 	}
-	token, err := d.console.exchangeToken(ctx, &ConsoleTokenRequest{GrantType: deviceCodeGrantType, DeviceCode: g.DeviceCode, ClientID: ConsoleClientIDCrossDevice, Scope: scopeAllAll}, 1)
+	q := u.Query()
+	q.Set("user_code", code)
+	u.RawQuery = q.Encode()
+	return u.String(), nil
+}
+
+func (d *mcpDeviceLogin) login(parent context.Context, id string) (*deviceGrant, error) {
+	started := time.Now()
+	ctx, cancel := context.WithDeadline(parent, started.Add(maxDeviceLoginWait))
+	defer cancel()
+	a, err := d.console.StartDeviceAuthorization(ctx, &ConsoleDeviceAuthorizationRequest{ClientID: ConsoleClientIDCrossDevice, Scope: scopeAllAll, DeviceInfo: consoleDeviceInfo})
 	if err != nil {
-		poll := deviceCodePollControl{interval: g.Interval, transientErrors: g.Failures}
-		if poll.handleTokenError(err) != nil {
-			return errors.New("device login denied, expired or failed; API call blocked")
+		return nil, errors.New("could not start Volcano Engine device login")
+	}
+	ctx, stop := context.WithDeadline(ctx, started.Add(time.Duration(a.ExpiresIn)*time.Second))
+	defer stop()
+	deadline, _ := ctx.Deadline()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	uri := a.VerificationURIComplete
+	if uri == "" {
+		uri = a.VerificationURI
+	}
+	link, err := deviceLoginURL(uri, a.UserCode)
+	if err != nil {
+		return nil, err
+	}
+	poll := newDeviceCodePollControl(a.Interval)
+	next := time.Now().Add(poll.interval)
+	token, err := newConfirmToken()
+	if err != nil {
+		return nil, errDeviceStore
+	}
+	rec := pendingRecord{DeviceLogin: true, Requester: id, Product: "Console", Action: "DeviceLogin"}
+	if err := d.store.CreatePending(ctx, token, rec, time.Until(deadline)+pendingTTLMargin); err != nil {
+		return nil, errDeviceStore
+	}
+	card := buildDeviceLoginCard(token, d.feishu.ns, link, deadline)
+	deliveryError := errors.New("could not deliver device login via Feishu")
+	decision, err := d.store.waitAfterSubscribe(ctx, token, time.Until(deadline), func() error {
+		if err := d.feishu.sendMessage(ctx, id, "interactive", card); err != nil {
+			return deliveryError
 		}
-		g.Interval, g.Failures = poll.interval, poll.transientErrors
-		g.NextPoll = time.Now().Add(g.Interval)
-		return errDevicePending
+		return nil
+	})
+	if err != nil {
+		if err == deliveryError {
+			return nil, err
+		}
+		if parent.Err() != nil {
+			return nil, parent.Err()
+		}
+		if !time.Now().Before(deadline) {
+			return nil, errors.New("device login timed out; API call blocked")
+		}
+		return nil, errDeviceStore
 	}
-	sts, err := ParseSTSCredentials(token.AccessToken)
-	if err != nil || token.ExpiresIn <= 0 {
-		return errors.New("invalid device login credentials")
+	if !decision.Approved || decision.Operator != id {
+		return nil, errors.New("device login rejected; API call blocked")
 	}
-	*g = deviceGrant{STS: sts, Expires: now.Add(time.Duration(token.ExpiresIn) * time.Second)}
-	return nil
+
+	// A card click alone never grants access. Respect the OAuth polling interval
+	// even when the user clicks before completing the browser flow.
+	for {
+		if sleepWithContext(ctx, time.Until(next)) != nil || ctx.Err() != nil {
+			return nil, fmt.Errorf("device login interrupted: %w", ctx.Err())
+		}
+		now := time.Now()
+		resp, err := d.console.exchangeToken(ctx, &ConsoleTokenRequest{GrantType: deviceCodeGrantType, DeviceCode: a.DeviceCode, ClientID: ConsoleClientIDCrossDevice, Scope: scopeAllAll}, 1)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if err != nil {
+			if poll.handleTokenError(err) != nil {
+				return nil, errors.New("device login denied, expired or failed; API call blocked")
+			}
+			next = time.Now().Add(poll.interval)
+			continue
+		}
+		sts, err := ParseSTSCredentials(resp.AccessToken)
+		expires := now.Add(time.Duration(resp.ExpiresIn) * time.Second)
+		if err != nil || time.Until(expires) < time.Millisecond {
+			return nil, errors.New("invalid device login credentials")
+		}
+		return &deviceGrant{STS: sts, Expires: expires}, nil
+	}
 }

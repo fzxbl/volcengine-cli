@@ -199,6 +199,8 @@ func applyStrongConfirmConfig(flags *pflag.FlagSet, options *mcpCommandOptions, 
 // enabled.
 type strongConfirmRuntime struct {
 	confirmer mcpConfirmer
+	store     *redisPendingStore
+	feishu    *feishuClient
 	callback  http.Handler
 	redis     *redis.Client
 }
@@ -228,9 +230,11 @@ func newStrongConfirmRuntime(o mcpCommandOptions) (*strongConfirmRuntime, error)
 	if allowlist != nil && len(allowlist) == 0 {
 		fmt.Fprintln(os.Stderr, "WARNING: strong confirmation requester allowlist is empty; every call that needs confirmation will be rejected")
 	}
+	feishu := newFeishuClient(o.FeishuAppID, o.FeishuAppSecret, o.FeishuCallbackNs)
 	return &strongConfirmRuntime{
+		store: store, feishu: feishu,
 		confirmer: &feishuConfirmer{
-			store: store, feishu: newFeishuClient(o.FeishuAppID, o.FeishuAppSecret, o.FeishuCallbackNs),
+			store: store, feishu: feishu,
 			auditor: auditor, timeout: o.ConfirmTimeout, replica: replica, allowlist: allowlist,
 		},
 		callback: newFeishuCallbackHandler(store, o.FeishuCardEncryptKey, auditor),
