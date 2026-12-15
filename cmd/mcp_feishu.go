@@ -275,11 +275,15 @@ func feishuDecrypt(encrypt, key string) (string, error) {
 
 // SendConfirmCard 向 openID 发送带同意/拒绝按钮的交互卡片，按钮 value 携带 token 与选择。
 func (c *feishuClient) SendConfirmCard(ctx context.Context, openID, token string, op confirmOperation) error {
+	return c.sendMessage(ctx, openID, "interactive", buildConfirmCard(token, op, c.ns))
+}
+
+func (c *feishuClient) sendMessage(ctx context.Context, openID, kind string, body interface{}) error {
 	tat, err := c.tenantToken(ctx)
 	if err != nil {
 		return err
 	}
-	content, err := json.Marshal(buildConfirmCard(token, op, c.ns))
+	content, err := json.Marshal(body)
 	if err != nil {
 		return err
 	}
@@ -289,7 +293,7 @@ func (c *feishuClient) SendConfirmCard(ctx context.Context, openID, token string
 	}
 	err = c.doJSON(ctx, "/open-apis/im/v1/messages?receive_id_type=open_id", tat, map[string]string{
 		"receive_id": openID,
-		"msg_type":   "interactive",
+		"msg_type":   kind,
 		"content":    string(content),
 	}, &res)
 	if err != nil {

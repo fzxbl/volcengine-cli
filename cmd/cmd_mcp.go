@@ -55,6 +55,7 @@ type mcpCommandOptions struct {
 
 	// Strong confirmation (feishu human-in-the-loop). Enabled only when the
 	// static token, feishu and redis groups are all configured.
+	UserDeviceLogin      bool
 	StaticToken          string
 	FeishuAppID          string
 	FeishuAppSecret      string
@@ -206,6 +207,7 @@ func newMCPCommand() *cobra.Command {
 	command.Flags().StringSliceVar(&options.OAuthScopes, "oauth-scopes", nil, tr("Required OAuth scopes"))
 	command.Flags().BoolVar(&options.EnableRunScript, "enable-run-script", false, tr("Enable run_script: trusted local Python execution with your OS privileges (stdio only, not a sandbox)"))
 	command.Flags().StringVar(&options.ScriptPython, "script-python", "", tr("Absolute path of the CPython 3.9+ interpreter for run_script"))
+	command.Flags().BoolVar(&options.UserDeviceLogin, "user-device-login", false, "Require per-requester Console device login via a trusted gateway, Feishu and Redis")
 	command.Flags().StringVar(&options.StaticToken, "mcp-token", "", tr("Static Bearer token clients must present (strong confirmation)"))
 	command.Flags().StringVar(&options.FeishuAppID, "feishu-app-id", "", tr("Feishu app ID for strong confirmation"))
 	command.Flags().StringVar(&options.FeishuAppSecret, "feishu-app-secret", "", tr("Feishu app secret for strong confirmation (prefer VOLCENGINE_MCP_FEISHU_APP_SECRET)"))
@@ -260,8 +262,17 @@ func runMCP(parent context.Context, options mcpCommandOptions) error {
 	if err != nil {
 		return err
 	}
+	if options.UserDeviceLogin && strong == nil {
+		return errors.New("--user-device-login requires strong confirmation (static gateway token, Feishu and Redis)")
+	}
 	if strong != nil {
 		defer strong.close()
+		if options.UserDeviceLogin {
+			invoker.deviceLogin, err = newMCPDeviceLogin(options, strong.redis)
+			if err != nil {
+				return err
+			}
+		}
 		invoker.confirmer = strong.confirmer
 		dependencies.feishuCallback = strong.callback
 	}
@@ -463,6 +474,10 @@ func newMCPSecuredMux(mux *http.ServeMux, baseURL, basePath, endpoint string, op
 	requesterHeader := strings.TrimSpace(options.RequesterHeader)
 	if requesterHeader == "" {
 		requesterHeader = defaultMCPRequesterHeader
+	}
+	if options.UserDeviceLogin {
+		// Only the authenticated gateway may populate the per-call _meta identity.
+		requesterHeader = ""
 	}
 	authMiddleware := oauthMiddleware
 	if strongConfirmEnabled(options) {

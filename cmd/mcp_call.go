@@ -6,7 +6,9 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
+	"github.com/volcengine/volcengine-cli/internal/safety"
 	"github.com/volcengine/volcengine-go-sdk/volcengine/credentials"
 )
 
@@ -16,6 +18,7 @@ type volcengineMCPInvoker struct {
 	startupRegion   string
 	reloadConfig    func() *Configure
 	confirmer       mcpConfirmer
+	deviceLogin     *mcpDeviceLogin
 }
 
 var mcpClientInitMu sync.Mutex
@@ -80,10 +83,31 @@ func (i *volcengineMCPInvoker) CallAPI(ctx context.Context, serviceName, action,
 	if err != nil {
 		return nil, err
 	}
+	metadata := mcpRequestMetadataFromContext(ctx)
+	var grant *deviceGrant
+	if i.deviceLogin != nil {
+		// Reject denied actions before sending any login or confirmation message.
+		if policy.Check(safety.CommandInfo{Product: serviceName, ProductAliases: safetyServiceAliases(serviceName), Action: action}).Action == safety.ActionDeny {
+			return nil, i.enforceMCPSafety(ctx, policy, serviceName, action, callRegion, parameters, yes)
+		}
+		grant, err = i.deviceLogin.authorize(ctx, metadata.Requester)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if err := i.enforceMCPSafety(ctx, policy, serviceName, action, callRegion, parameters, yes); err != nil {
 		return nil, err
 	}
-	client, err := i.resolveClient(callRegion, mcpRequestMetadataFromContext(ctx))
+	var client *mcpResolvedClient
+	if i.deviceLogin != nil {
+		// Pin this grant across human approval. Never switch users or fall back.
+		if !time.Now().Before(grant.Expires) {
+			return nil, fmt.Errorf("device login expired during approval; retry call_api")
+		}
+		client, err = i.deviceClient(callRegion, grant.STS)
+	} else {
+		client, err = i.resolveClient(callRegion, metadata)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -204,4 +228,19 @@ func defaultChainCredentialIdentity(value credentials.Value) string {
 
 func staticMCPCredentials(value *mcpCredentials) *credentials.Credentials {
 	return credentials.NewStaticCredentials(value.AccessKeyID, value.SecretAccessKey, value.SessionToken)
+}
+
+// A fresh context with no config prevents profile selection and login-cache writes.
+func (i *volcengineMCPInvoker) deviceClient(region string, sts *STSCredentials) (*mcpResolvedClient, error) {
+	region = resolveMCPRegion(region, i.startupRegion, "", os.Getenv("VOLCENGINE_REGION"))
+	c := NewContext()
+	flag, _ := c.fixedFlags.AddByName("region")
+	flag.SetValue(region)
+	mcpClientInitMu.Lock()
+	defer mcpClientInitMu.Unlock()
+	sdk, err := newSimpleClient(c, credentials.NewStaticCredentials(sts.AccessKeyID, sts.SecretAccessKey, sts.SessionToken))
+	if err != nil {
+		return nil, formatActionError(err)
+	}
+	return &mcpResolvedClient{sdk: sdk, region: region, credentialSource: "device-login"}, nil
 }

@@ -359,3 +359,13 @@ HTTP 服务默认只监听 `127.0.0.1:8888`。只有在正确部署认证和 TLS
 ---
 
 [← 高级用法](5-Advanced-zh.md) | MCP 服务[(English)](6-MCP.md) | [Proxy-CLI →](7-ProxyCLI-zh.md)
+
+## 多用户设备登录
+
+在已配置飞书强确认、静态网关 token 和 Redis 的服务上，使用 `ve mcp --transport streamable-http --user-device-login` 开启。需要非空的 `VOLCENGINE_MCP_CONFIRM_ALLOW_REQUESTERS` 白名单和独立的 `VOLCENGINE_MCP_DEVICE_KEY`（32 字节随机密钥的标准 Base64 编码，所有副本一致）。不能同时指定 profile。
+
+**信任边界**：静态 token 认证网关。仅允许可信网关持有它，通过安全链路接入。网关必须验证最终用户，并覆盖每次 tools/call 的 `_meta` 发起人字段（默认 `volcengine.com/requester`，可用 `VOLCENGINE_MCP_REQUESTER_META_KEY` 修改），填入同一飞书应用下的 open_id。共享 token 的持有者可指定任意白名单身份。此模式关闭 requester 请求头回退，忽略请求头云凭证、本机 profile 和默认凭证链。
+
+首次允许的 call_api 触发飞书私信。请核实是本人发起，在火山引擎控制台选择正确账号并输入用户码，再重试原调用。每次重试最多查询一次授权结果，遵守服务端轮询间隔。登录沿用 ve login 的 Console:All:All 范围，实际权限由所选云身份决定。绑定依据是完成设备授权的账号，系统不校验飞书用户和云账号是否同一自然人。登录不代替危险操作的单次确认。公开 API 目录和文档查询不需要登录。
+
+Redis 按前缀、飞书应用和 open_id 隔离，使用 AES-256-GCM 加密待授权状态或 STS 凭证，按服务端 expires_in 过期。不同环境请使用独立前缀和密钥。不保存刷新令牌，过期后需重新登录。Redis 或解密失败时阻止调用。密钥轮换时同时切换前缀或清理对应的旧授权记录。
