@@ -69,10 +69,16 @@ func TestRegisterMCPTools(t *testing.T) {
 	registerMCPTools(registrar, rootSupport, stubMCPInvoker{}, &fakeDocsModule{}, nil, nil, "", "")
 
 	want := []string{"list_services", "list_apis", "get_api_parameters", "search_api", "call_api", "search_docs", "fetch_docs"}
+	titles := map[string]bool{}
 	for _, name := range want {
 		if registrar.tools[name] == nil {
 			t.Fatalf("tool %q was not registered", name)
 		}
+		annotations := registrar.tools[name].Annotations
+		if annotations == nil || !strings.Contains(annotations.Title, "火山引擎") || titles[annotations.Title] || len([]rune(annotations.Title)) > 40 {
+			t.Fatalf("expected a distinct, concise tool title for %s, got %+v", name, annotations)
+		}
+		titles[annotations.Title] = true
 	}
 	// run_script is only registered when trusted local execution is enabled.
 	if registrar.tools["run_script"] != nil || len(registrar.tools) != len(want) {

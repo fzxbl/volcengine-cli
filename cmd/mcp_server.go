@@ -104,7 +104,7 @@ func registerMCPTools(registrar mcpToolRegistrar, support *RootSupport, invoker 
 		requesterMetaKey = defaultMCPRequesterMetaKey
 	}
 	searchAPITool := protocol.NewToolWithRawSchema("search_api", "Start API discovery here. Searches the official public Volcano Engine API catalog (no credentials needed) and returns, per result, only action, service, version, FullContent and score as published by the catalog. Get the parameters this CLI sends with get_api_parameters; call_api uses the CLI's built-in version of the service. Use NextOffset as offset for more results. If the search fails or finds nothing useful, fall back to list_services and list_apis.", json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","description":"Keywords or a natural-language task.","minLength":1,"maxLength":1000},"limit":{"type":"integer","description":"Page size.","minimum":1,"maximum":50,"default":10},"offset":{"type":"integer","description":"Number of records to skip; use NextOffset from the previous page.","minimum":0,"default":0}},"required":["query"],"additionalProperties":false}`))
-	searchAPITool.Annotations = mcpExternalReadOnlyToolAnnotations()
+	searchAPITool.Annotations = mcpExternalReadOnlyToolAnnotations("按关键词搜索火山引擎公开 API 目录，查找服务和操作名")
 	registrar.RegisterTool(searchAPITool, func(ctx context.Context, request *protocol.CallToolRequest) (*protocol.CallToolResult, error) {
 		if searchModule == nil {
 			return mcpErrorResult(fmt.Errorf("API search is not available")), nil
@@ -129,13 +129,13 @@ func registerMCPTools(registrar mcpToolRegistrar, support *RootSupport, invoker 
 	})
 
 	listServicesTool := protocol.NewToolWithRawSchema("list_services", "Fallback discovery when search_api fails or finds nothing useful: list every Volcano Engine service code supported by this CLI. Use the returned service code with list_apis.", json.RawMessage(`{"type":"object","properties":{}}`))
-	listServicesTool.Annotations = mcpReadOnlyToolAnnotations()
+	listServicesTool.Annotations = mcpReadOnlyToolAnnotations("列出火山引擎 CLI 支持的全部服务代码")
 	registrar.RegisterTool(listServicesTool, func(_ context.Context, _ *protocol.CallToolRequest) (*protocol.CallToolResult, error) {
 		return mcpJSONResult(listMCPServices(support))
 	})
 
 	listAPIsTool := protocol.NewToolWithRawSchema("list_apis", "Fallback discovery when search_api fails or finds nothing useful: list every supported API action for one Volcano Engine service code returned by list_services.", json.RawMessage(`{"type":"object","properties":{"service":{"type":"string"}},"required":["service"]}`))
-	listAPIsTool.Annotations = mcpReadOnlyToolAnnotations()
+	listAPIsTool.Annotations = mcpReadOnlyToolAnnotations("按服务代码列出火山引擎 CLI 支持的 API 操作")
 	registrar.RegisterTool(listAPIsTool, func(_ context.Context, request *protocol.CallToolRequest) (*protocol.CallToolResult, error) {
 		serviceName, err := mcpStringArgument(request.Arguments, "service", true)
 		if err != nil {
@@ -149,7 +149,7 @@ func registerMCPTools(registrar mcpToolRegistrar, support *RootSupport, invoker 
 	})
 
 	getParametersTool := protocol.NewToolWithRawSchema("get_api_parameters", "Get request parameters, types, required fields, and an example for a Volcano Engine API.", json.RawMessage(`{"type":"object","properties":{"service":{"type":"string"},"api":{"type":"string"}},"required":["service","api"]}`))
-	getParametersTool.Annotations = mcpReadOnlyToolAnnotations()
+	getParametersTool.Annotations = mcpReadOnlyToolAnnotations("查看火山引擎 API 的参数类型、必填项和请求示例")
 	registrar.RegisterTool(getParametersTool, func(_ context.Context, request *protocol.CallToolRequest) (*protocol.CallToolResult, error) {
 		serviceName, err := mcpStringArgument(request.Arguments, "service", true)
 		if err != nil {
@@ -169,6 +169,7 @@ func registerMCPTools(registrar mcpToolRegistrar, support *RootSupport, invoker 
 	callAPITool := protocol.NewToolWithRawSchema("call_api", "Call any supported Volcano Engine API. Cloud IAM permissions and the local safety policy determine whether the call is allowed.", mcpCallAPIInputSchema(safety.MCPApprovalDescription))
 	readOnly, destructive, idempotent, openWorld := false, true, false, true
 	callAPITool.Annotations = &protocol.ToolAnnotations{
+		Title:        "调用火山引擎 API 查询或变更资源，受 IAM 和本地策略限制",
 		ReadOnlyHint: &readOnly, DestructiveHint: &destructive, IdempotentHint: &idempotent, OpenWorldHint: &openWorld,
 	}
 	registrar.RegisterTool(callAPITool, func(ctx context.Context, request *protocol.CallToolRequest) (*protocol.CallToolResult, error) {
@@ -224,7 +225,7 @@ func registerMCPTools(registrar mcpToolRegistrar, support *RootSupport, invoker 
 	}
 
 	searchDocsTool := protocol.NewToolWithRawSchema("search_docs", "Search public Volcano Engine documentation and return matching titles, URLs, service codes, and text snippets.", json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","description":"Text to search for.","minLength":1},"limit":{"type":"integer","description":"Maximum number of documents to return.","minimum":1,"default":10},"service_codes":{"type":"array","description":"Optional service codes used to filter results.","items":{"type":"string"}},"snippet_length":{"type":"integer","description":"Maximum number of Unicode characters per result snippet.","minimum":1,"default":600}},"required":["query"],"additionalProperties":false}`))
-	searchDocsTool.Annotations = mcpExternalReadOnlyToolAnnotations()
+	searchDocsTool.Annotations = mcpExternalReadOnlyToolAnnotations("按关键词搜索火山引擎官方文档，返回链接和摘要")
 	registrar.RegisterTool(searchDocsTool, func(ctx context.Context, request *protocol.CallToolRequest) (*protocol.CallToolResult, error) {
 		if docsModule == nil {
 			return mcpErrorResult(fmt.Errorf("documentation search is not configured")), nil
@@ -255,7 +256,7 @@ func registerMCPTools(registrar mcpToolRegistrar, support *RootSupport, invoker 
 	})
 
 	fetchDocsTool := protocol.NewToolWithRawSchema("fetch_docs", "Fetch a public Volcano Engine documentation article and return a Unicode-safe page of its cleaned text content.", json.RawMessage(`{"type":"object","properties":{"url":{"type":"string","description":"Volcano Engine documentation URL returned by search_docs.","minLength":1},"start_index":{"type":"integer","description":"Zero-based Unicode character index at which to start.","minimum":0,"default":0},"max_length":{"type":"integer","description":"Maximum number of Unicode characters to return.","minimum":1,"default":5000}},"required":["url"],"additionalProperties":false}`))
-	fetchDocsTool.Annotations = mcpExternalReadOnlyToolAnnotations()
+	fetchDocsTool.Annotations = mcpExternalReadOnlyToolAnnotations("按链接分页读取火山引擎官方文档正文")
 	registrar.RegisterTool(fetchDocsTool, func(ctx context.Context, request *protocol.CallToolRequest) (*protocol.CallToolResult, error) {
 		if docsModule == nil {
 			return mcpErrorResult(fmt.Errorf("documentation fetch is not configured")), nil
@@ -294,16 +295,18 @@ func mcpBoolArgument(arguments map[string]interface{}, name string) (bool, error
 	return result, nil
 }
 
-func mcpReadOnlyToolAnnotations() *protocol.ToolAnnotations {
+func mcpReadOnlyToolAnnotations(title string) *protocol.ToolAnnotations {
 	readOnly, destructive, idempotent, openWorld := true, false, true, false
 	return &protocol.ToolAnnotations{
+		Title:        title,
 		ReadOnlyHint: &readOnly, DestructiveHint: &destructive, IdempotentHint: &idempotent, OpenWorldHint: &openWorld,
 	}
 }
 
-func mcpExternalReadOnlyToolAnnotations() *protocol.ToolAnnotations {
+func mcpExternalReadOnlyToolAnnotations(title string) *protocol.ToolAnnotations {
 	readOnly, destructive, idempotent, openWorld := true, false, true, true
 	return &protocol.ToolAnnotations{
+		Title:        title,
 		ReadOnlyHint: &readOnly, DestructiveHint: &destructive, IdempotentHint: &idempotent, OpenWorldHint: &openWorld,
 	}
 }

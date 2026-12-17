@@ -48,6 +48,7 @@ func registerMCPRunScriptTool(registrar mcpToolRegistrar, runner mcpScriptRunner
 	tool := protocol.NewToolWithRawSchema("run_script", mcpRunScriptDescription, mcpRunScriptInputSchema())
 	readOnly, destructive, idempotent, openWorld := false, true, false, true
 	tool.Annotations = &protocol.ToolAnnotations{
+		Title:        "在受信本地环境运行 Python 脚本，批量调用火山引擎 API",
 		ReadOnlyHint: &readOnly, DestructiveHint: &destructive, IdempotentHint: &idempotent, OpenWorldHint: &openWorld,
 	}
 	registrar.RegisterTool(tool, func(ctx context.Context, request *protocol.CallToolRequest) (*protocol.CallToolResult, error) {

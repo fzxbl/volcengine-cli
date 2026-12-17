@@ -259,7 +259,7 @@ func TestMCPRunScriptToolParsesArgumentsAndFlagsUnsuccessfulRuns(t *testing.T) {
 	registrar := &recordingMCPRegistrar{}
 	registerMCPTools(registrar, rootSupport, stubMCPInvoker{}, &fakeDocsModule{}, nil, runner, "", "")
 	tool := registrar.tools["run_script"]
-	if tool == nil || tool.Annotations == nil || !*tool.Annotations.DestructiveHint || *tool.Annotations.ReadOnlyHint || !strings.Contains(tool.Description, "not a sandbox") {
+	if tool == nil || tool.Annotations == nil || tool.Annotations.Title == "" || !*tool.Annotations.DestructiveHint || *tool.Annotations.ReadOnlyHint || !strings.Contains(tool.Description, "not a sandbox") {
 		t.Fatalf("run_script tool = %#v", tool)
 	}
 	handler := registrar.handlers["run_script"]
