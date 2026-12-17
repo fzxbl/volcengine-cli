@@ -362,7 +362,7 @@ HTTP 服务默认只监听 `127.0.0.1:8888`。只有在正确部署认证和 TLS
 
 ## 多用户设备登录
 
-在已配置飞书强确认、静态网关 token 和 Redis 的服务上，使用 `ve mcp --transport streamable-http --user-device-login` 开启。需要非空的 `VOLCENGINE_MCP_CONFIRM_ALLOW_REQUESTERS` 白名单和独立的 `VOLCENGINE_MCP_DEVICE_KEY`（32 字节随机密钥的标准 Base64 编码，所有副本一致）。不能同时指定 profile。
+在已配置飞书强确认、静态网关 token 和 Redis 的服务上，使用 `ve mcp --transport streamable-http --user-device-login` 开启。必须有可信网关提供的用户身份。`VOLCENGINE_MCP_CONFIRM_ALLOW_REQUESTERS` 未设置时不限制人员，显式为空则拒绝所有人。需要独立的 `VOLCENGINE_MCP_DEVICE_KEY`（32 字节随机密钥的标准 Base64 编码，所有副本一致）。不能同时指定 profile。
 
 **信任边界**：静态 token 认证网关。仅允许可信网关持有它，通过安全链路接入。网关必须验证最终用户，并覆盖每次 tools/call 的 `_meta` 发起人字段（默认 `volcengine.com/requester`，可用 `VOLCENGINE_MCP_REQUESTER_META_KEY` 修改），填入同一飞书应用下的 open_id。共享 token 的持有者可指定任意白名单身份。此模式关闭 requester 请求头回退，忽略请求头云凭证、本机 profile 和默认凭证链。
 

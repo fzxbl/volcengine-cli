@@ -75,10 +75,10 @@ func TestMCPDeviceLoginIsolation(t *testing.T) {
 	}))
 	defer server.Close()
 	t.Setenv("VOLCENGINE_ENDPOINT", server.URL)
-	replica := func() *volcengineMCPInvoker {
+	replica := func(ids []string) *volcengineMCPInvoker {
 		db := redis.NewClient(&redis.Options{Addr: mr.Addr(), MaxRetries: -1})
 		t.Cleanup(func() { db.Close() })
-		d, err := newMCPDeviceLogin(mcpCommandOptions{Transport: mcpTransportStreamableHTTP, ConfirmAllowRequesters: []string{"alice", "bob"}}, &strongConfirmRuntime{redis: db, store: newRedisPendingStore(db, "test:"), feishu: newFeishuClient("", "", "vecli")})
+		d, err := newMCPDeviceLogin(mcpCommandOptions{Transport: mcpTransportStreamableHTTP, ConfirmAllowRequesters: ids}, &strongConfirmRuntime{redis: db, store: newRedisPendingStore(db, "test:"), feishu: newFeishuClient("", "", "vecli")})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -86,7 +86,8 @@ func TestMCPDeviceLoginIsolation(t *testing.T) {
 		d.feishu.baseURL = server.URL
 		return &volcengineMCPInvoker{deviceLogin: d, reloadConfig: func() *Configure { panic("accessed shared profile") }}
 	}
-	a, b := replica(), replica()
+	a, b := replica(nil), replica(nil)
+	restricted := replica([]string{"alice"})
 	call := func(i *volcengineMCPInvoker, id string) error {
 		ctx := context.WithValue(context.Background(), mcpRequestMetadataContextKey{}, mcpRequestMetadata{Requester: id, Credentials: &mcpCredentials{AccessKeyID: "header", SecretAccessKey: "header"}})
 		region := "cn-beijing"
@@ -96,7 +97,10 @@ func TestMCPDeviceLoginIsolation(t *testing.T) {
 		_, err := i.CallAPI(ctx, "sts", "GetCallerIdentity", region, nil, true)
 		return err
 	}
-	for _, id := range []string{"", "mallory"} {
+	if call(restricted, "mallory") == nil || call(replica([]string{}), "alice") == nil {
+		t.Fatal("explicit allowlist not enforced")
+	}
+	for _, id := range []string{"", " "} {
 		if err := call(a, id); err == nil {
 			t.Fatal("missing requester check")
 		}

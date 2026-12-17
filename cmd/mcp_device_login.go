@@ -35,8 +35,8 @@ type deviceGrant struct {
 }
 
 func newMCPDeviceLogin(o mcpCommandOptions, runtime *strongConfirmRuntime) (*mcpDeviceLogin, error) {
-	if o.Transport != mcpTransportStreamableHTTP || o.Profile != "" || len(o.ConfirmAllowRequesters) == 0 {
-		return nil, errors.New("--user-device-login requires streamable-http, a nonempty requester allowlist and no explicit profile")
+	if o.Transport != mcpTransportStreamableHTTP || o.Profile != "" {
+		return nil, errors.New("--user-device-login requires streamable-http and no explicit profile")
 	}
 	key, err := base64.StdEncoding.DecodeString(os.Getenv("VOLCENGINE_MCP_DEVICE_KEY"))
 	if err != nil || len(key) != 32 {
@@ -88,8 +88,8 @@ func (d *mcpDeviceLogin) replace(ctx context.Context, key, old, next string, ttl
 }
 
 func (d *mcpDeviceLogin) authorize(ctx context.Context, id string) (*deviceGrant, error) {
-	if _, ok := d.allowed[id]; !ok || id == "" {
-		return nil, errors.New("device login requires an allowlisted requester from the trusted gateway")
+	if _, ok := d.allowed[id]; strings.TrimSpace(id) == "" || (d.allowed != nil && !ok) {
+		return nil, errors.New("device login requires an authorized requester from the trusted gateway")
 	}
 	key := fmt.Sprintf("%s%x", d.prefix, sha256.Sum256([]byte(id)))
 	raw, err := d.db.Get(ctx, key).Result()
