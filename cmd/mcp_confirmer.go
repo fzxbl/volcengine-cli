@@ -84,6 +84,13 @@ func (c *feishuConfirmer) Confirm(ctx context.Context, op confirmOperation) (boo
 		ev.EnforcedBy = "allowlist"
 		return reject("rejected", fmt.Errorf("requester %s is not in the strong confirmation allowlist", op.Requester))
 	}
+	recipient := op.Recipient
+	if c.feishu.identityType == "" {
+		recipient = op.Requester
+	}
+	if !validTrustedID(recipient) {
+		return reject("rejected", errors.New("trusted Feishu recipient required"))
+	}
 	token, err := newConfirmToken()
 	if err != nil {
 		return reject("rejected", fmt.Errorf("generate confirmation token: %w", err))
@@ -91,13 +98,14 @@ func (c *feishuConfirmer) Confirm(ctx context.Context, op confirmOperation) (boo
 	ev.Token = token
 
 	rec := pendingRecord{
-		Requester: op.Requester, Product: op.Product, Action: op.Action, Region: op.Region,
+		Requester: op.Requester, Recipient: recipient, IdentityType: c.feishu.recipientType(),
+		Product: op.Product, Action: op.Action, Region: op.Region,
 		Params: paramsSummary(op.Params), Purpose: clipPurpose(op.Purpose),
 	}
 	if err := c.store.CreatePending(ctx, token, rec, c.timeout+pendingTTLMargin); err != nil {
 		return reject("rejected", fmt.Errorf("create pending confirmation: %w", err))
 	}
-	if err := c.feishu.SendConfirmCard(ctx, op.Requester, token, op); err != nil {
+	if err := c.feishu.SendConfirmCard(ctx, recipient, token, op); err != nil {
 		return reject("rejected", fmt.Errorf("send confirmation card: %w", err))
 	}
 

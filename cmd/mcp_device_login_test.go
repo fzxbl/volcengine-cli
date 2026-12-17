@@ -36,6 +36,9 @@ func TestMCPDeviceLoginIsolation(t *testing.T) {
 		case "/open-apis/auth/v3/tenant_access_token/internal":
 			fmt.Fprint(w, `{"tenant_access_token":"test","expire":3600}`)
 		case "/open-apis/im/v1/messages":
+			if r.URL.Query().Get("receive_id_type") != "open_id" {
+				t.Error("wrong delivery type")
+			}
 			var msg map[string]string
 			if err := json.NewDecoder(r.Body).Decode(&msg); err != nil {
 				t.Error(err)
@@ -84,12 +87,13 @@ func TestMCPDeviceLoginIsolation(t *testing.T) {
 		}
 		d.console = NewConsoleOAuthClient(&ConsoleOAuthClientConfig{EndpointURL: server.URL})
 		d.feishu.baseURL = server.URL
+		d.feishu.identityType = "open_id"
 		return &volcengineMCPInvoker{deviceLogin: d, reloadConfig: func() *Configure { panic("accessed shared profile") }}
 	}
 	a, b := replica(nil), replica(nil)
 	restricted := replica([]string{"alice"})
 	call := func(i *volcengineMCPInvoker, id string) error {
-		ctx := context.WithValue(context.Background(), mcpRequestMetadataContextKey{}, mcpRequestMetadata{Requester: id, Credentials: &mcpCredentials{AccessKeyID: "header", SecretAccessKey: "header"}})
+		ctx := context.WithValue(context.Background(), mcpRequestMetadataContextKey{}, mcpRequestMetadata{Requester: id, Recipient: "ou_" + id, Credentials: &mcpCredentials{AccessKeyID: "header", SecretAccessKey: "header"}})
 		region := "cn-beijing"
 		if id == "bob" {
 			region = "cn-shanghai"
@@ -129,7 +133,7 @@ func TestMCPDeviceLoginIsolation(t *testing.T) {
 				}
 			}
 		}
-		if msg["receive_id"] != id || msg["msg_type"] != "interactive" || strings.Contains(msg["content"], "private") || json.Unmarshal([]byte(msg["content"]), &card) != nil || len(card.Elements) != 3 {
+		if msg["receive_id"] != "ou_"+id || msg["msg_type"] != "interactive" || strings.Contains(msg["content"], "private") || json.Unmarshal([]byte(msg["content"]), &card) != nil || len(card.Elements) != 3 {
 			t.Fatalf("incorrect delivery: %v", msg)
 		}
 		link := card.Elements[1].Actions[0].URL
@@ -158,7 +162,7 @@ func TestMCPDeviceLoginIsolation(t *testing.T) {
 	click := func(token, id, action, want string) {
 		t.Helper()
 		h := newFeishuCallbackHandler(b.deviceLogin.store, cbKey, nil)
-		rr := cbRun(h, cbReq(encBody(t, event2(action, token, id)), ""))
+		rr := cbRun(h, cbReq(encBody(t, event2(action, token, "ou_"+id)), ""))
 		if rr.Code != 200 || !strings.Contains(rr.Body.String(), want) || strings.Contains(rr.Body.String(), "user_code") {
 			t.Fatal(rr.Body.String())
 		}
@@ -199,6 +203,9 @@ func TestMCPDeviceLoginIsolation(t *testing.T) {
 			}(id)
 		}
 		wg.Wait()
+	}
+	if _, err := b.deviceLogin.authorize(context.Background(), "alice"); err == nil {
+		t.Fatal("reused cache without recipient")
 	}
 	if calls != 6 || polls != 3 || starts != 2 {
 		t.Fatalf("calls=%d polls=%d", calls, polls)
@@ -243,7 +250,10 @@ func TestMCPDeviceLoginIsolation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
 	timed := make(chan error, 1)
-	go func() { _, err := a.deviceLogin.authorize(ctx, "alice"); timed <- err }()
+	go func() {
+		_, err := a.deviceLogin.authorize(context.WithValue(ctx, mcpRequestMetadataContextKey{}, mcpRequestMetadata{Recipient: "ou_alice"}), "alice")
+		timed <- err
+	}()
 	late := receive("alice", 6, timed)
 	if err := wait(timed); err == nil {
 		t.Fatal("accepted timeout")

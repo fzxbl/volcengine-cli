@@ -91,7 +91,19 @@ func (d *mcpDeviceLogin) authorize(ctx context.Context, id string) (*deviceGrant
 	if _, ok := d.allowed[id]; strings.TrimSpace(id) == "" || (d.allowed != nil && !ok) {
 		return nil, errors.New("device login requires an authorized requester from the trusted gateway")
 	}
-	key := fmt.Sprintf("%s%x", d.prefix, sha256.Sum256([]byte(id)))
+	recipient, binding := id, id
+	if d.feishu.identityType != "" {
+		recipient = mcpRequestMetadataFromContext(ctx).Recipient
+		if !validTrustedID(recipient) {
+			return nil, errors.New("trusted Feishu recipient required")
+		}
+		data, err := json.Marshal([]string{id, d.feishu.identityType, recipient})
+		if err != nil {
+			return nil, err
+		}
+		binding = string(data)
+	}
+	key := fmt.Sprintf("%s%x", d.prefix, sha256.Sum256([]byte(binding)))
 	raw, err := d.db.Get(ctx, key).Result()
 	if err != nil && err != redis.Nil {
 		return nil, errDeviceStore
@@ -142,7 +154,7 @@ func (d *mcpDeviceLogin) authorize(ctx context.Context, id string) (*deviceGrant
 			_ = d.replace(cleanup, key, lease, "", 0)
 		}
 	}()
-	grant, err := d.login(ctx, id)
+	grant, err := d.login(ctx, id, recipient)
 	if err != nil {
 		return nil, err
 	}
@@ -174,7 +186,7 @@ func deviceLoginURL(raw, code string) (string, error) {
 	return u.String(), nil
 }
 
-func (d *mcpDeviceLogin) login(parent context.Context, id string) (*deviceGrant, error) {
+func (d *mcpDeviceLogin) login(parent context.Context, id, recipient string) (*deviceGrant, error) {
 	started := time.Now()
 	ctx, cancel := context.WithDeadline(parent, started.Add(maxDeviceLoginWait))
 	defer cancel()
@@ -202,14 +214,14 @@ func (d *mcpDeviceLogin) login(parent context.Context, id string) (*deviceGrant,
 	if err != nil {
 		return nil, errDeviceStore
 	}
-	rec := pendingRecord{DeviceLogin: true, Requester: id, Product: "Console", Action: "DeviceLogin"}
+	rec := pendingRecord{DeviceLogin: true, Requester: id, Recipient: recipient, IdentityType: d.feishu.recipientType(), Product: "Console", Action: "DeviceLogin"}
 	if err := d.store.CreatePending(ctx, token, rec, time.Until(deadline)+pendingTTLMargin); err != nil {
 		return nil, errDeviceStore
 	}
 	card := buildDeviceLoginCard(token, d.feishu.ns, link, deadline)
 	deliveryError := errors.New("could not deliver device login via Feishu")
 	decision, err := d.store.waitAfterSubscribe(ctx, token, time.Until(deadline), func() error {
-		if err := d.feishu.sendMessage(ctx, id, "interactive", card); err != nil {
+		if err := d.feishu.sendMessage(ctx, recipient, "interactive", card); err != nil {
 			return deliveryError
 		}
 		return nil
@@ -226,7 +238,7 @@ func (d *mcpDeviceLogin) login(parent context.Context, id string) (*deviceGrant,
 		}
 		return nil, errDeviceStore
 	}
-	if !decision.Approved || decision.Operator != id {
+	if !decision.Approved || decision.Operator != recipient {
 		return nil, errors.New("device login rejected; API call blocked")
 	}
 

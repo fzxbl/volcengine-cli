@@ -54,7 +54,7 @@ func TestCallAPIRequesterFromMeta(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			ch := make(chan string, 1)
 			registrar := &recordingMCPRegistrar{}
-			registerMCPTools(registrar, rootSupport, ctxCapturingInvoker{requester: ch}, &fakeDocsModule{}, nil, nil, key)
+			registerMCPTools(registrar, rootSupport, ctxCapturingInvoker{requester: ch}, &fakeDocsModule{}, nil, nil, key, "")
 			ctx := context.WithValue(context.Background(), mcpRequestMetadataContextKey{}, mcpRequestMetadata{Requester: "ou_header"})
 			res, err := registrar.handlers["call_api"](ctx, &protocol.CallToolRequest{
 				Arguments: map[string]interface{}{"service": "sts", "api": "GetCallerIdentity"},
@@ -73,7 +73,7 @@ func TestCallAPIRequesterFromMeta(t *testing.T) {
 func TestCallAPIEmptyRequesterStaysEmpty(t *testing.T) {
 	ch := make(chan string, 1)
 	registrar := &recordingMCPRegistrar{}
-	registerMCPTools(registrar, rootSupport, ctxCapturingInvoker{requester: ch}, &fakeDocsModule{}, nil, nil, "")
+	registerMCPTools(registrar, rootSupport, ctxCapturingInvoker{requester: ch}, &fakeDocsModule{}, nil, nil, "", "")
 	// empty configured key defaults to volcengine.com/requester
 	_, _ = registrar.handlers["call_api"](context.Background(), &protocol.CallToolRequest{
 		Arguments: map[string]interface{}{"service": "sts", "api": "GetCallerIdentity"},
@@ -118,5 +118,33 @@ func TestRequesterMetaKeyEnv(t *testing.T) {
 	_ = applyStrongConfirmEnvironment(flags, &o)
 	if o.RequesterMetaKey != "flag/k" {
 		t.Fatalf("flag must win, got %q", o.RequesterMetaKey)
+	}
+}
+
+func TestDualIdentityRequiresBothMetaFields(t *testing.T) {
+	for _, kind := range []string{"open_id", "user_id", "union_id"} {
+		var options mcpCommandOptions
+		t.Setenv("VOLCENGINE_MCP_FEISHU_IDENTITY_TYPE", kind)
+		if err := applyStrongConfirmEnvironment(configFlagSet(&options), &options); err != nil || options.FeishuIdentityType != kind {
+			t.Fatal(kind, err)
+		}
+		ch := make(chan string, 3)
+		registrar := &recordingMCPRegistrar{}
+		registerMCPTools(registrar, rootSupport, ctxCapturingInvoker{requester: ch}, &fakeDocsModule{}, nil, nil, "identity_id", kind)
+		ctx := withMCPRequester(context.Background(), "header")
+		for _, meta := range []map[string]interface{}{{"identity_id": "alice"}, {"feishu_" + kind: "receiver"}, {"identity_id": "alice", "feishu_" + kind: "receiver"}} {
+			_, err := registrar.handlers["call_api"](ctx, &protocol.CallToolRequest{Arguments: map[string]interface{}{"service": "sts", "api": "GetCallerIdentity"}, Meta: meta})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if len(ch) != 1 || <-ch != "alice" {
+			t.Fatal("missing identity accepted or principal lost", kind)
+		}
+	}
+	t.Setenv("VOLCENGINE_MCP_FEISHU_IDENTITY_TYPE", "chat_id")
+	var o mcpCommandOptions
+	if applyStrongConfirmEnvironment(configFlagSet(&o), &o) == nil {
+		t.Fatal("unsupported recipient type")
 	}
 }

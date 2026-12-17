@@ -371,3 +371,5 @@ HTTP 服务默认只监听 `127.0.0.1:8888`。只有在正确部署认证和 TLS
 登录沿用 ve login 的 Console:All:All 范围，实际权限由所选云身份决定。绑定依据是完成设备授权的账号，系统不校验飞书用户和云账号是否同一自然人。登录不代替危险操作的单次确认。公开 API 目录和文档查询不需要登录。
 
 Redis 按前缀、飞书应用和 open_id 隔离，设备码仅保留在等待请求的进程内，使用 AES-256-GCM 加密 STS 凭证，按服务端 expires_in 过期。不同环境请使用独立前缀和密钥。不保存刷新令牌，过期后需重新登录。Redis 或解密失败时阻止调用。密钥轮换时同时切换前缀或清理对应的旧授权记录。
+
+配置 `VOLCENGINE_MCP_FEISHU_IDENTITY_TYPE`（open_id、user_id 或 union_id）启用双身份：`VOLCENGINE_MCP_REQUESTER_META_KEY=identity_id` 用于业务白名单和审计，网关同时覆盖 `feishu_<类型>` 用于设备授权与确认卡片。凭证按业务身份和接收人类型、ID 共同隔离。未配置时保留原单身份模式。

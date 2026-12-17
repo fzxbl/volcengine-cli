@@ -14,11 +14,13 @@ import (
 const resultKeyTTL = 10 * time.Minute
 
 type pendingRecord struct {
-	DeviceLogin bool `json:",omitempty"`
-	Requester   string
-	Product     string
-	Action      string
-	Region      string
+	DeviceLogin  bool `json:",omitempty"`
+	Requester    string
+	Recipient    string `json:",omitempty"`
+	IdentityType string `json:",omitempty"`
+	Product      string
+	Action       string
+	Region       string
 	// Params 是发卡时脱敏并截断后的参数摘要，供点击后原地重建「原卡内容」，
 	// 无需把展示字段塞进按钮 value。
 	Params string

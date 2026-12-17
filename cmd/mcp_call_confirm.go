@@ -29,6 +29,7 @@ func (i *volcengineMCPInvoker) enforceMCPSafety(ctx context.Context, policy *saf
 			Action:    action,
 			Region:    region,
 			Requester: metadata.Requester,
+			Recipient: metadata.Recipient,
 			Purpose:   metadata.Purpose,
 			Params:    params,
 		})

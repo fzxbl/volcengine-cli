@@ -98,7 +98,7 @@ func newMCPAPISearchResult(result apisearch.SearchResult) mcpAPISearchResult {
 
 // registerMCPTools registers the MCP tools. scriptRunner is nil unless
 // trusted local script execution was explicitly enabled.
-func registerMCPTools(registrar mcpToolRegistrar, support *RootSupport, invoker mcpAPIInvoker, docsModule mcpDocsModule, searchModule mcpAPISearchModule, scriptRunner mcpScriptRunner, requesterMetaKey string) {
+func registerMCPTools(registrar mcpToolRegistrar, support *RootSupport, invoker mcpAPIInvoker, docsModule mcpDocsModule, searchModule mcpAPISearchModule, scriptRunner mcpScriptRunner, requesterMetaKey, identityType string) {
 	requesterMetaKey = strings.TrimSpace(requesterMetaKey)
 	if requesterMetaKey == "" {
 		requesterMetaKey = defaultMCPRequesterMetaKey
@@ -196,12 +196,18 @@ func registerMCPTools(registrar mcpToolRegistrar, support *RootSupport, invoker 
 		if err != nil {
 			return mcpErrorResult(err), nil
 		}
-		// _meta is the primary requester source; the header-derived requester
-		// already in ctx is the fallback.
-		if requester, ok := request.Meta[requesterMetaKey].(string); ok {
-			if requester = strings.TrimSpace(requester); requester != "" && len(requester) <= mcpRequesterMaxLength {
-				ctx = withMCPRequester(ctx, requester)
+		requester, _ := request.Meta[requesterMetaKey].(string)
+		if identityType != "" {
+			recipient, _ := request.Meta["feishu_"+identityType].(string)
+			if !validTrustedID(requester) || !validTrustedID(recipient) {
+				return mcpErrorResult(fmt.Errorf("trusted business and Feishu identities required")), nil
 			}
+			metadata := mcpRequestMetadataFromContext(ctx)
+			metadata.Requester, metadata.Recipient = requester, recipient
+			ctx = context.WithValue(ctx, mcpRequestMetadataContextKey{}, metadata)
+		} else if requester = strings.TrimSpace(requester); validTrustedID(requester) {
+			// Legacy mode also supports header-derived requester identity.
+			ctx = withMCPRequester(ctx, requester)
 		}
 		if purpose := mcpPurposeFromMeta(request.Meta); purpose != "" {
 			ctx = withMCPPurpose(ctx, purpose)
@@ -419,4 +425,8 @@ func mcpCompactJSONResult(value interface{}) (*protocol.CallToolResult, error) {
 
 func mcpErrorResult(err error) *protocol.CallToolResult {
 	return &protocol.CallToolResult{IsError: true, Content: []protocol.Content{&protocol.TextContent{Type: "text", Text: err.Error()}}}
+}
+
+func validTrustedID(id string) bool {
+	return id != "" && id == strings.TrimSpace(id) && len(id) <= mcpRequesterMaxLength
 }

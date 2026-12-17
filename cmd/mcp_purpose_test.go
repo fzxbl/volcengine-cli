@@ -46,7 +46,7 @@ func (i purposeCapturingInvoker) CallAPI(ctx context.Context, _, _, _ string, _ 
 func TestCallAPIPurposeFromMeta(t *testing.T) {
 	ch := make(chan mcpRequestMetadata, 1)
 	registrar := &recordingMCPRegistrar{}
-	registerMCPTools(registrar, rootSupport, purposeCapturingInvoker{got: ch}, &fakeDocsModule{}, nil, nil, "")
+	registerMCPTools(registrar, rootSupport, purposeCapturingInvoker{got: ch}, &fakeDocsModule{}, nil, nil, "", "")
 	ctx := context.WithValue(context.Background(), mcpRequestMetadataContextKey{}, mcpRequestMetadata{Requester: "ou_header"})
 	_, _ = registrar.handlers["call_api"](ctx, &protocol.CallToolRequest{
 		Arguments: map[string]interface{}{"service": "ecs", "api": "DescribeInstances"},

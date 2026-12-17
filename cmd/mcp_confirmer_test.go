@@ -185,3 +185,27 @@ func TestConfirmCreatePendingFailureRejects(t *testing.T) {
 	}
 	checkEvent(t, a, "rejected")
 }
+
+func TestConfirmUsesSeparateIdentity(t *testing.T) {
+	st := &fakeConfirmStore{decision: confirmDecision{Approved: true, Operator: "recipient"}}
+	c, _, sends := newTestConfirmer(t, st, 200)
+	c.allowlist = map[string]struct{}{"employee": {}}
+	c.feishu.identityType = "union_id"
+	op := testConfirmOp()
+	op.Requester = "employee"
+	if _, err := c.Confirm(context.Background(), op); err == nil || *sends != 0 {
+		t.Fatal("missing recipient accepted")
+	}
+	op.Recipient = "recipient"
+	if ok, err := c.Confirm(context.Background(), op); err != nil || !ok {
+		t.Fatal(err)
+	}
+	if len(st.created) != 1 {
+		t.Fatal(st.created)
+	}
+	for _, rec := range st.created {
+		if rec.Requester != "employee" || rec.Recipient != "recipient" || rec.IdentityType != "union_id" {
+			t.Fatal(rec)
+		}
+	}
+}

@@ -100,6 +100,14 @@ func validateStrongConfirmOptions(o mcpCommandOptions) error {
 // applyStrongConfirmEnvironment fills strong-confirm options from VOLCENGINE_MCP_*
 // environment variables for flags that were not passed on the command line.
 func applyStrongConfirmEnvironment(flags *pflag.FlagSet, options *mcpCommandOptions) error {
+	if kind, ok := os.LookupEnv("VOLCENGINE_MCP_FEISHU_IDENTITY_TYPE"); ok {
+		switch kind {
+		case "open_id", "user_id", "union_id":
+			options.FeishuIdentityType = kind
+		default:
+			return fmt.Errorf("invalid VOLCENGINE_MCP_FEISHU_IDENTITY_TYPE")
+		}
+	}
 	for _, setting := range []struct {
 		flag, environment string
 		target            *string
@@ -231,6 +239,7 @@ func newStrongConfirmRuntime(o mcpCommandOptions) (*strongConfirmRuntime, error)
 		fmt.Fprintln(os.Stderr, "WARNING: strong confirmation requester allowlist is empty; every call that needs confirmation will be rejected")
 	}
 	feishu := newFeishuClient(o.FeishuAppID, o.FeishuAppSecret, o.FeishuCallbackNs)
+	feishu.identityType = o.FeishuIdentityType
 	return &strongConfirmRuntime{
 		store: store, feishu: feishu,
 		confirmer: &feishuConfirmer{

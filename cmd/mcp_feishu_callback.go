@@ -9,23 +9,23 @@ import (
 
 const maxFeishuCallbackBody = 1 << 20
 
+type feishuIDs struct {
+	OpenID  string `json:"open_id"`
+	UserID  string `json:"user_id"`
+	UnionID string `json:"union_id"`
+}
+
 type feishuCallbackPayload struct {
-	// Encrypt 在加密模式下承载整个密文信封 {"encrypt":...}。
 	Encrypt   string `json:"encrypt"`
 	Type      string `json:"type"`
 	Challenge string `json:"challenge"`
-	OpenID    string `json:"open_id"`
-	Operator  struct {
-		OpenID string `json:"open_id"`
-	} `json:"operator"`
-	Action feishuCallbackAction `json:"action"`
-	// Event 承载事件订阅 card.action.trigger（schema 2.0）的点击人与按钮数据。
-	Event struct {
-		OpenID   string `json:"open_id"`
-		Operator struct {
-			OpenID string `json:"open_id"`
-		} `json:"operator"`
-		Action feishuCallbackAction `json:"action"`
+	feishuIDs
+	Operator feishuIDs            `json:"operator"`
+	Action   feishuCallbackAction `json:"action"`
+	Event    struct {
+		feishuIDs
+		Operator feishuIDs            `json:"operator"`
+		Action   feishuCallbackAction `json:"action"`
 	} `json:"event"`
 }
 
@@ -61,9 +61,23 @@ func (p feishuCallbackPayload) value() feishuActionValue {
 	return p.Event.Action.parse()
 }
 
-// operator 取点击人（open_id，由飞书填充、不可伪造）：顶层/event 下各处回退。
-func (p feishuCallbackPayload) operator() string {
-	return firstNonEmpty(p.Operator.OpenID, p.OpenID, p.Event.Operator.OpenID, p.Event.OpenID)
+// Only compare the ID type used to send the card, never a different namespace.
+func (p feishuCallbackPayload) operator(kind string) string {
+	for _, ids := range []feishuIDs{p.Operator, p.feishuIDs, p.Event.Operator, p.Event.feishuIDs} {
+		var id string
+		switch kind {
+		case "open_id":
+			id = ids.OpenID
+		case "user_id":
+			id = ids.UserID
+		case "union_id":
+			id = ids.UnionID
+		}
+		if id != "" {
+			return id
+		}
+	}
+	return ""
 }
 
 // decodeFeishuPayload 解出回调明文：若 body 是 {"encrypt":...} 则用 encryptKey 解密后解析，
@@ -140,7 +154,6 @@ func newFeishuCallbackHandler(store pendingStore, encryptKey string, auditor con
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
-		operator := p.operator()
 
 		ctx := r.Context()
 		rec, ok, err := store.GetPending(ctx, val.Token)
@@ -154,8 +167,13 @@ func newFeishuCallbackHandler(store pendingStore, encryptKey string, auditor con
 			return
 		}
 
-		// 只有发起人本人可同意；空 operator 永不匹配。
-		approved := val.Action == "approve" && operator != "" && operator == rec.Requester
+		// The stored delivery namespace controls the callback, not the button payload.
+		idType, recipient := rec.IdentityType, rec.Recipient
+		if idType == "" && recipient == "" {
+			idType, recipient = "open_id", rec.Requester
+		} // pre-upgrade record
+		operator := p.operator(idType)
+		approved := val.Action == "approve" && operator != "" && operator == recipient
 		kind := "rejected"
 		if approved {
 			kind = "approved"

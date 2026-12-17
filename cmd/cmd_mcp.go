@@ -63,6 +63,7 @@ type mcpCommandOptions struct {
 	FeishuCallbackNs     string
 	RequesterHeader      string
 	RequesterMetaKey     string
+	FeishuIdentityType   string
 	RedisAddr            string
 	RedisPassword        string
 	RedisDB              int
@@ -243,7 +244,8 @@ type mcpToolDependencies struct {
 	// confirmation is enabled.
 	feishuCallback http.Handler
 	// requesterMetaKey is the tools/call _meta key holding the requester.
-	requesterMetaKey string
+	requesterMetaKey   string
+	feishuIdentityType string
 }
 
 func runMCP(parent context.Context, options mcpCommandOptions) error {
@@ -311,7 +313,7 @@ func runMCP(parent context.Context, options mcpCommandOptions) error {
 }
 
 func newMCPToolDependencies(ctx context.Context, options mcpCommandOptions, invoker *volcengineMCPInvoker) (mcpToolDependencies, error) {
-	dependencies := mcpToolDependencies{search: apisearch.New(clientUserAgent(os.LookupEnv)), requesterMetaKey: options.RequesterMetaKey}
+	dependencies := mcpToolDependencies{search: apisearch.New(clientUserAgent(os.LookupEnv)), requesterMetaKey: options.RequesterMetaKey, feishuIdentityType: options.FeishuIdentityType}
 	if !options.EnableRunScript {
 		return dependencies, nil
 	}
@@ -534,7 +536,7 @@ func newMCPServer(serverTransport transport.ServerTransport, invoker mcpAPIInvok
 	if err != nil {
 		return nil, err
 	}
-	registerMCPTools(mcpServerRegistrar{server: mcpServer}, rootSupport, invoker, docs.New(docsUserAgent(os.LookupEnv)), dependencies.search, dependencies.scriptRunner, dependencies.requesterMetaKey)
+	registerMCPTools(mcpServerRegistrar{server: mcpServer}, rootSupport, invoker, docs.New(docsUserAgent(os.LookupEnv)), dependencies.search, dependencies.scriptRunner, dependencies.requesterMetaKey, dependencies.feishuIdentityType)
 	return mcpServer, nil
 }
 

@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"sync"
@@ -27,13 +28,21 @@ const (
 // confirmOperation 描述待用户确认的一次高危操作。
 type confirmOperation struct {
 	Product, Action, Region, Requester string
+	Recipient                          string
 	// Purpose 是 _meta.purpose 里模型自述的调用目的（未经校验），只供审批人参考与审计。
 	Purpose string
 	Params  map[string]interface{}
 }
 
-// feishuClient 是最小飞书客户端，仅依赖标准库，并缓存 tenant_access_token。
+func (c *feishuClient) recipientType() string {
+	if c.identityType == "" {
+		return "open_id"
+	}
+	return c.identityType
+}
+
 type feishuClient struct {
+	identityType     string
 	appID, appSecret string
 	ns               string // optional callback namespace tag written to card button values
 	baseURL          string
@@ -69,6 +78,7 @@ func (c *feishuClient) doJSON(ctx context.Context, path, bearer string, payload 
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
+		log.Printf("feishu_transport_failed path=%q error_type=%T", path, err)
 		return err
 	}
 	defer resp.Body.Close()
@@ -76,8 +86,19 @@ func (c *feishuClient) doJSON(ctx context.Context, path, bearer string, payload 
 	if err != nil {
 		return err
 	}
-	if resp.StatusCode/100 != 2 {
-		return fmt.Errorf("feishu %s: http %d: %s", path, resp.StatusCode, truncateDebugString(string(body), 200))
+	// Do not log response bodies: they may contain credentials or card contents.
+	var status struct {
+		Code int `json:"code"`
+	}
+	if err := json.Unmarshal(body, &status); err != nil || resp.StatusCode/100 != 2 || status.Code != 0 {
+		log.Printf("feishu_request_failed path=%q http=%d code=%d log_id=%.128q", path, resp.StatusCode, status.Code, resp.Header.Get("X-Tt-Logid"))
+		if resp.StatusCode/100 != 2 {
+			return fmt.Errorf("feishu %s: http %d code %d", path, resp.StatusCode, status.Code)
+		}
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("feishu %s: code %d", path, status.Code)
 	}
 	return json.Unmarshal(body, out)
 }
@@ -89,8 +110,6 @@ func (c *feishuClient) tenantToken(ctx context.Context) (string, error) {
 		return c.token, nil
 	}
 	var res struct {
-		Code   int    `json:"code"`
-		Msg    string `json:"msg"`
 		Token  string `json:"tenant_access_token"`
 		Expire int    `json:"expire"`
 	}
@@ -99,8 +118,8 @@ func (c *feishuClient) tenantToken(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if res.Code != 0 || res.Token == "" {
-		return "", fmt.Errorf("feishu tenant_access_token: code %d: %s", res.Code, res.Msg)
+	if res.Token == "" {
+		return "", fmt.Errorf("feishu tenant_access_token: missing token")
 	}
 	// 提前 60 秒过期，避免边界时刻使用失效 token。
 	ttl := time.Duration(res.Expire)*time.Second - 60*time.Second
@@ -298,12 +317,12 @@ func feishuDecrypt(encrypt, key string) (string, error) {
 	return string(data[:len(data)-n]), nil
 }
 
-// SendConfirmCard 向 openID 发送带同意/拒绝按钮的交互卡片，按钮 value 携带 token 与选择。
-func (c *feishuClient) SendConfirmCard(ctx context.Context, openID, token string, op confirmOperation) error {
-	return c.sendMessage(ctx, openID, "interactive", buildConfirmCard(token, op, c.ns))
+// SendConfirmCard 向 recipient 发送带同意/拒绝按钮的交互卡片，按钮 value 携带 token 与选择。
+func (c *feishuClient) SendConfirmCard(ctx context.Context, recipient, token string, op confirmOperation) error {
+	return c.sendMessage(ctx, recipient, "interactive", buildConfirmCard(token, op, c.ns))
 }
 
-func (c *feishuClient) sendMessage(ctx context.Context, openID, kind string, body interface{}) error {
+func (c *feishuClient) sendMessage(ctx context.Context, recipient, kind string, body interface{}) error {
 	tat, err := c.tenantToken(ctx)
 	if err != nil {
 		return err
@@ -312,20 +331,14 @@ func (c *feishuClient) sendMessage(ctx context.Context, openID, kind string, bod
 	if err != nil {
 		return err
 	}
-	var res struct {
-		Code int    `json:"code"`
-		Msg  string `json:"msg"`
-	}
-	err = c.doJSON(ctx, "/open-apis/im/v1/messages?receive_id_type=open_id", tat, map[string]string{
-		"receive_id": openID,
+	var res struct{}
+	err = c.doJSON(ctx, "/open-apis/im/v1/messages?receive_id_type="+c.recipientType(), tat, map[string]string{
+		"receive_id": recipient,
 		"msg_type":   kind,
 		"content":    string(content),
 	}, &res)
 	if err != nil {
 		return err
-	}
-	if res.Code != 0 {
-		return fmt.Errorf("feishu send message: code %d: %s", res.Code, res.Msg)
 	}
 	return nil
 }

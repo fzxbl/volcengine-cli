@@ -36,6 +36,8 @@ type mcpRequestMetadata struct {
 	// Requester is the trusted upstream-supplied requester identity (e.g. a
 	// feishu open_id). It is default-trusted and empty when absent or invalid.
 	Requester string
+	// Recipient is the trusted Feishu ID, distinct from the business principal.
+	Recipient string
 	// Purpose is the caller's self-reported reason for the call, read from
 	// tools/call _meta.purpose. It is written by the model and unverified:
 	// it is shown to approvers and recorded in audit events, never used for

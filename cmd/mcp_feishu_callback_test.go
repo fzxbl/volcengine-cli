@@ -377,3 +377,24 @@ func mustMarshalJSON(t *testing.T, v interface{}) []byte {
 	}
 	return b
 }
+
+func TestBoundCallbackIdentity(t *testing.T) {
+	for _, kind := range []string{"open_id", "user_id", "union_id"} {
+		for _, match := range []bool{false, true} {
+			st, _, h := cbSetup()
+			st.rec["tok1"] = pendingRecord{Requester: "employee", Recipient: "target", IdentityType: kind}
+			field := kind
+			if !match {
+				field = "open_id"
+				if kind == field {
+					field = "user_id"
+				}
+			}
+			payload := strings.Replace(event2("approve", "tok1", "target"), `"open_id"`, `"`+field+`"`, 1)
+			rr := cbRun(h, signedEnc(t, payload))
+			if rr.Code != 200 || len(st.published) != 1 || st.published[0].Approved != match {
+				t.Fatal(kind, match, rr.Code, st.published)
+			}
+		}
+	}
+}
