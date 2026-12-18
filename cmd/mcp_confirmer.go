@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"time"
 )
@@ -17,9 +18,10 @@ type mcpConfirmer interface {
 	Confirm(ctx context.Context, op confirmOperation) (bool, error)
 }
 
-// feishuConfirmer sends a feishu card to the requester and waits for the
-// decision published through the pending store.
+// feishuConfirmer shares allowlist and audit checks across both modes.
+// Managed instances never create a local operation card or consume its callback.
 type feishuConfirmer struct {
+	managed bool
 	store   pendingStore
 	feishu  *feishuClient
 	auditor confirmAuditor
@@ -83,6 +85,27 @@ func (c *feishuConfirmer) Confirm(ctx context.Context, op confirmOperation) (boo
 	if !c.requesterAllowed(op.Requester) {
 		ev.EnforcedBy = "allowlist"
 		return reject("rejected", fmt.Errorf("requester %s is not in the strong confirmation allowlist", op.Requester))
+	}
+	if c.managed {
+		d := mcpRequestMetadataFromContext(ctx).delegation
+		if d == nil || d.IdentityID() != op.Requester {
+			return reject("rejected", errors.New("missing signed confirmation context"))
+		}
+		ev.EnforcedBy = "delegation"
+		// The generic template must display the exact signed arguments. Do not
+		// pass values the original card would redact to that template.
+		raw := string(d.Arguments())
+		if (len(op.Params) != 0 && !reflect.DeepEqual(op.Params, sanitizeDebugValue(op.Params))) || redactSensitiveText(raw) != raw {
+			return reject("rejected", errors.New("sensitive arguments cannot be displayed for confirmation"))
+		}
+		receipt, err := d.Claim(ctx, c.timeout, nil)
+		ev.Token = receipt
+		if err != nil {
+			return reject("rejected", err)
+		}
+		ev.Operator, ev.Decision, ev.DecidedAt = d.IdentityID(), "approved", time.Now()
+		c.auditor.Log(ev)
+		return true, nil
 	}
 	recipient := op.Recipient
 	if c.feishu.identityType == "" {

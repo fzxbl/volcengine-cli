@@ -2,12 +2,14 @@ package cmd
 
 import (
 	"fmt"
-	"github.com/redis/go-redis/v9"
-	"github.com/spf13/pflag"
 	"net/http"
 	"os"
 	"strings"
 	"time"
+
+	"github.com/redis/go-redis/v9"
+	"github.com/spf13/pflag"
+	"github.com/volcengine/volcengine-cli/internal/safety"
 )
 
 const (
@@ -52,10 +54,8 @@ func requesterAllowlist(ids []string) map[string]struct{} {
 	return set
 }
 
-// strongConfirmEnabled reports whether all three configuration groups are set:
-// feishu (app id, app secret, card encrypt key), redis (addr) and static token.
 func strongConfirmEnabled(o mcpCommandOptions) bool {
-	return o.StaticToken != "" &&
+	return o.confirmClient != nil || o.StaticToken != "" &&
 		o.FeishuAppID != "" && o.FeishuAppSecret != "" && o.FeishuCardEncryptKey != "" &&
 		o.RedisAddr != ""
 }
@@ -64,6 +64,34 @@ func strongConfirmEnabled(o mcpCommandOptions) bool {
 // unconfigured or fully and consistently configured. A partial or conflicting
 // configuration yields an error naming the missing or conflicting items.
 func validateStrongConfirmOptions(o mcpCommandOptions) error {
+	if o.confirmClient != nil {
+		if o.Transport != mcpTransportStreamableHTTP || o.OAuth || len(o.StaticToken) < 32 ||
+			len(o.ConfirmAllowRequesters) == 0 || o.ConfirmTimeout <= 0 {
+			return fmt.Errorf("managed confirmation requires streamable-http, a static token (>=32 bytes), an allowlist and a positive timeout")
+		}
+		for _, scope := range o.confirmClient.Scopes {
+			service, api := scope.Bindings["service"], scope.Bindings["api"]
+			if scope.Tool != "call_api" || len(scope.Bindings) != 3 ||
+				!mcpRegionPattern.MatchString(scope.Bindings["region"]) || !rootSupport.IsValidAction(service, api) {
+				return fmt.Errorf("managed scope requires call_api and fixed service, api and region")
+			}
+			info := safety.CommandInfo{Product: service, ProductAliases: safetyServiceAliases(service), Action: api}
+			if scope.Effect == "read" && managedReadPolicy.Check(info).Action != safety.ActionAllow && !safety.IsSensitiveRead(info) {
+				return fmt.Errorf("managed scope for %s %s requires write access", service, api)
+			}
+		}
+		if !o.UserDeviceLogin {
+			if o.Profile != "" {
+				return fmt.Errorf("managed static mode does not support --profile")
+			}
+			_, err := managedStaticCredentials()
+			return err
+		}
+		// The device-login app may differ from the entry app. open_id is app-scoped.
+		if o.FeishuIdentityType != "user_id" {
+			return fmt.Errorf("managed device login requires VOLCENGINE_MCP_FEISHU_IDENTITY_TYPE=user_id")
+		}
+	}
 	anyConfigured := o.StaticToken != "" || o.FeishuAppID != "" || o.FeishuAppSecret != "" ||
 		o.FeishuCardEncryptKey != "" || o.RedisAddr != ""
 	if !anyConfigured {
@@ -213,7 +241,11 @@ type strongConfirmRuntime struct {
 	redis     *redis.Client
 }
 
-func (r *strongConfirmRuntime) close() { _ = r.redis.Close() }
+func (r *strongConfirmRuntime) close() {
+	if r.redis != nil {
+		_ = r.redis.Close()
+	}
+}
 
 // newStrongConfirmRuntime validates the options and, when strong confirmation
 // is enabled, builds the Redis store, Feishu client, auditor, confirmer and
@@ -226,26 +258,29 @@ func newStrongConfirmRuntime(o mcpCommandOptions) (*strongConfirmRuntime, error)
 	if !strongConfirmEnabled(o) {
 		return nil, nil
 	}
-	client := redis.NewClient(&redis.Options{Addr: o.RedisAddr, Username: o.RedisUsername, Password: o.RedisPassword, DB: o.RedisDB})
-	prefix := o.RedisKeyPrefix
-	if prefix != "" && !strings.HasSuffix(prefix, ":") {
-		prefix += ":"
-	}
-	store := newRedisPendingStore(client, prefix)
 	auditor := newJSONConfirmAuditor(os.Stderr)
 	replica, _ := os.Hostname()
 	allowlist := requesterAllowlist(o.ConfirmAllowRequesters)
 	if allowlist != nil && len(allowlist) == 0 {
 		fmt.Fprintln(os.Stderr, "WARNING: strong confirmation requester allowlist is empty; every call that needs confirmation will be rejected")
 	}
+	confirmer := &feishuConfirmer{auditor: auditor, timeout: o.ConfirmTimeout, replica: replica, allowlist: allowlist, managed: o.confirmClient != nil}
+	if confirmer.managed && !o.UserDeviceLogin {
+		return &strongConfirmRuntime{confirmer: confirmer}, nil
+	}
+	client := redis.NewClient(&redis.Options{Addr: o.RedisAddr, Username: o.RedisUsername, Password: o.RedisPassword, DB: o.RedisDB})
+	prefix := o.RedisKeyPrefix
+	if prefix != "" && !strings.HasSuffix(prefix, ":") {
+		prefix += ":"
+	}
+	store := newRedisPendingStore(client, prefix)
 	feishu := newFeishuClient(o.FeishuAppID, o.FeishuAppSecret, o.FeishuCallbackNs)
 	feishu.identityType = o.FeishuIdentityType
+	if !confirmer.managed {
+		confirmer.store, confirmer.feishu = store, feishu
+	}
 	return &strongConfirmRuntime{
-		store: store, feishu: feishu,
-		confirmer: &feishuConfirmer{
-			store: store, feishu: feishu,
-			auditor: auditor, timeout: o.ConfirmTimeout, replica: replica, allowlist: allowlist,
-		},
+		store: store, feishu: feishu, confirmer: confirmer,
 		callback: newFeishuCallbackHandler(store, o.FeishuCardEncryptKey, auditor),
 		redis:    client,
 	}, nil

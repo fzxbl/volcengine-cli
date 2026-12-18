@@ -11,6 +11,8 @@ import (
 	"regexp"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/fzxbl/mcp-toolify/confirmclient"
 )
 
 const mcpRequesterMaxLength = 256
@@ -32,6 +34,7 @@ type mcpCredentials struct {
 }
 
 type mcpRequestMetadata struct {
+	delegation  *confirmclient.Delegation
 	Credentials *mcpCredentials
 	// Requester is the trusted upstream-supplied requester identity (e.g. a
 	// feishu open_id). It is default-trusted and empty when absent or invalid.

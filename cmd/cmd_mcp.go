@@ -19,6 +19,7 @@ import (
 	"github.com/ThinkInAIXYZ/go-mcp/protocol"
 	"github.com/ThinkInAIXYZ/go-mcp/server"
 	"github.com/ThinkInAIXYZ/go-mcp/transport"
+	"github.com/fzxbl/mcp-toolify/confirmclient"
 	"github.com/spf13/cobra"
 	"github.com/volcengine/volcengine-cli/internal/apisearch"
 	"github.com/volcengine/volcengine-cli/internal/docs"
@@ -53,8 +54,8 @@ type mcpCommandOptions struct {
 	EnableRunScript bool
 	ScriptPython    string
 
-	// Strong confirmation (feishu human-in-the-loop). Enabled only when the
-	// static token, feishu and redis groups are all configured.
+	// A managed instance requires a signed delegation for each tool call.
+	confirmClient        *confirmclient.Client
 	UserDeviceLogin      bool
 	StaticToken          string
 	FeishuAppID          string
@@ -180,6 +181,10 @@ func newMCPCommand() *cobra.Command {
 				return err
 			}
 			options.Transport = transportName
+			options.confirmClient, err = confirmclient.FromEnv(options.StaticToken)
+			if err != nil {
+				return err
+			}
 			if err := validateStrongConfirmOptions(options); err != nil {
 				return err
 			}
@@ -238,8 +243,10 @@ func mcpUsageTemplate() string {
 
 // mcpToolDependencies are optional tool backends.
 type mcpToolDependencies struct {
-	search       mcpAPISearchModule
-	scriptRunner mcpScriptRunner
+	allowed       map[string]struct{}
+	confirmClient *confirmclient.Client
+	search        mcpAPISearchModule
+	scriptRunner  mcpScriptRunner
 	// feishuCallback serves the Feishu card callback when strong
 	// confirmation is enabled.
 	feishuCallback http.Handler
@@ -313,7 +320,10 @@ func runMCP(parent context.Context, options mcpCommandOptions) error {
 }
 
 func newMCPToolDependencies(ctx context.Context, options mcpCommandOptions, invoker *volcengineMCPInvoker) (mcpToolDependencies, error) {
-	dependencies := mcpToolDependencies{search: apisearch.New(clientUserAgent(os.LookupEnv)), requesterMetaKey: options.RequesterMetaKey, feishuIdentityType: options.FeishuIdentityType}
+	dependencies := mcpToolDependencies{
+		confirmClient: options.confirmClient, allowed: requesterAllowlist(options.ConfirmAllowRequesters),
+		search: apisearch.New(clientUserAgent(os.LookupEnv)), requesterMetaKey: options.RequesterMetaKey, feishuIdentityType: options.FeishuIdentityType,
+	}
 	if !options.EnableRunScript {
 		return dependencies, nil
 	}
@@ -477,7 +487,7 @@ func newMCPSecuredMux(mux *http.ServeMux, baseURL, basePath, endpoint string, op
 	if requesterHeader == "" {
 		requesterHeader = defaultMCPRequesterHeader
 	}
-	if options.UserDeviceLogin {
+	if options.UserDeviceLogin || options.confirmClient != nil {
 		// Only the authenticated gateway may populate the per-call _meta identity.
 		requesterHeader = ""
 	}
@@ -536,7 +546,7 @@ func newMCPServer(serverTransport transport.ServerTransport, invoker mcpAPIInvok
 	if err != nil {
 		return nil, err
 	}
-	registerMCPTools(mcpServerRegistrar{server: mcpServer}, rootSupport, invoker, docs.New(docsUserAgent(os.LookupEnv)), dependencies.search, dependencies.scriptRunner, dependencies.requesterMetaKey, dependencies.feishuIdentityType)
+	registerMCPTools(mcpServerRegistrar{server: mcpServer, client: dependencies.confirmClient, allowed: dependencies.allowed}, rootSupport, invoker, docs.New(docsUserAgent(os.LookupEnv)), dependencies.search, dependencies.scriptRunner, dependencies.requesterMetaKey, dependencies.feishuIdentityType)
 	return mcpServer, nil
 }
 

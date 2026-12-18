@@ -360,6 +360,23 @@ HTTP 服务默认只监听 `127.0.0.1:8888`。只有在正确部署认证和 TLS
 
 [← 高级用法](5-Advanced-zh.md) | MCP 服务[(English)](6-MCP.md) | [Proxy-CLI →](7-ProxyCLI-zh.md)
 
+## A2A 受管确认
+
+将 `MCP_CONFIRM_CONFIG` 设为内联 JSON 可启用专用实例。提前通过密钥管理系统注入两个不同的、各至少 32 字节的随机值，分别用作网关令牌 `VOLCENGINE_MCP_TOKEN` 和委托签名密钥 `A2A_MCP_SECRET`。以下示例把查询实例也设为 `write`，便于验证完整确认流程。部署时请替换来源、目标 Agent、授权范围、服务名和确认服务地址，使其与控制面下发的配置一致。
+
+```sh
+export VOLCENGINE_MCP_CONFIRM_ALLOW_REQUESTERS='alice,bob'
+export MCP_CONFIRM_CONFIG='{"issuer":"0123abcd","agent_id":"00000000-0000-4000-8000-000000000001","url":"https://ops-runtime.example.com","service":"ops","secret_env":"A2A_MCP_SECRET","scopes":[{"skill_id":"ve.instances","tool":"call_api","resource":"ve/ecs","effect":"write","bindings":{"service":"ecs","api":"DescribeInstances","region":"cn-beijing"}}]}'
+ve mcp --transport streamable-http
+```
+
+- 仅支持 Streamable HTTP，使用 Bearer 认证。每次 `tools/call` 都必须携带网关签名的 `_meta` 委托。服务用签名身份校验非空白名单，拒绝请求头云凭证。静态模式须从密钥管理系统注入 `VOLCENGINE_ACCESS_KEY` 和 `VOLCENGINE_SECRET_KEY`，临时凭证还需 `VOLCENGINE_SESSION_TOKEN`。缺少任一密钥时拒绝启动。此模式禁止 `--profile`，不使用本机配置、OIDC 或机器角色，无需配置飞书或 Redis。
+- 只开放 `call_api`。每项授权固定 `service`、`api` 和 `region`，仅允许额外提交 `parameters` 对象。禁止 `yes`、重复的 `Action` 或 `Version`、冲突的地域和空值参数。写操作必须配置为 `write`。
+- 本地 `deny` 优先于登录和确认。所有 `write`、官方预设识别的敏感读取以及本地 `confirm` 规则命中的操作都会同步等待。确认服务通过用户进入当前会话的飞书应用发卡。仅在同一操作和参数获得批准且成功领取一次性凭据后执行。拒绝、超时、校验或领取失败均终止调用。统一卡片展示完整签名参数，原卡片需要脱敏的字段和 URL 查询参数会在发卡前被拦截。云端写请求收到错误时不会自动重试。
+- 可选的 `--user-device-login` 仍需要下文的飞书、Redis 和设备密钥，并且必须配置 `VOLCENGINE_MCP_FEISHU_IDENTITY_TYPE=user_id`。设备授权应用只发送云登录卡，收件人来自签名中的 `user_id`。跨应用无法复用 `open_id`。操作确认仍由入口应用发送。
+
+保留原有独立模式请移除 `MCP_CONFIRM_CONFIG`。空值或配置错误会导致启动失败。独立实例拒绝含委托的请求，受管调用失败也不会回退到固定飞书应用。下文关于请求头与未签名身份字段的说明只适用于独立模式。
+
 ## 多用户设备登录
 
 在已配置飞书强确认、静态网关 token 和 Redis 的服务上，使用 `ve mcp --transport streamable-http --user-device-login` 开启。必须有可信网关提供的用户身份。`VOLCENGINE_MCP_CONFIRM_ALLOW_REQUESTERS` 未设置时不限制人员，显式为空则拒绝所有人。需要独立的 `VOLCENGINE_MCP_DEVICE_KEY`（32 字节随机密钥的标准 Base64 编码，所有副本一致）。不能同时指定 profile。

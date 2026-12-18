@@ -67,6 +67,18 @@ var sensitiveReads = []string{
 	"vpn:DescribeVpnConnectionAttributes", "vpn:DescribeVpnConnections",
 }
 
+// IsSensitiveRead distinguishes sensitive reads from mutations when a caller
+// holds a read-only grant. Both require approval under confirm-writes.
+func IsSensitiveRead(command CommandInfo) bool {
+	ids := commandIdentifiers(command)
+	for _, pattern := range sensitiveReads {
+		if matchAnyIdentifier(pattern, ids) {
+			return true
+		}
+	}
+	return false
+}
+
 // writeLikeReads are APIs named like reads that generate content,
 // parameters or tasks.
 var writeLikeReads = []string{
