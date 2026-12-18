@@ -54,6 +54,14 @@ func requesterAllowlist(ids []string) map[string]struct{} {
 	return set
 }
 
+func managedDiscoveryTool(name string) bool {
+	switch name {
+	case "search_api", "list_services", "list_apis", "get_api_parameters", "search_docs", "fetch_docs":
+		return true
+	}
+	return false
+}
+
 func strongConfirmEnabled(o mcpCommandOptions) bool {
 	return o.confirmClient != nil || o.StaticToken != "" &&
 		o.FeishuAppID != "" && o.FeishuAppSecret != "" && o.FeishuCardEncryptKey != "" &&
@@ -70,10 +78,19 @@ func validateStrongConfirmOptions(o mcpCommandOptions) error {
 			return fmt.Errorf("managed confirmation requires streamable-http, a static token (>=32 bytes), an allowlist and a positive timeout")
 		}
 		for _, scope := range o.confirmClient.Scopes {
+			if managedDiscoveryTool(scope.Tool) && scope.Effect == "read" && len(scope.Bindings) == 0 {
+				continue
+			}
+			// Only an explicit empty object opts into signing a separate target
+			// on every personal call. Missing/null bindings are a config error.
+			if scope.Tool == "call_api" && scope.Bindings != nil && len(scope.Bindings) == 0 &&
+				o.UserDeviceLogin && scope.Effect == "write" {
+				continue
+			}
 			service, api := scope.Bindings["service"], scope.Bindings["api"]
 			if scope.Tool != "call_api" || len(scope.Bindings) != 3 ||
 				!mcpRegionPattern.MatchString(scope.Bindings["region"]) || !rootSupport.IsValidAction(service, api) {
-				return fmt.Errorf("managed scope requires call_api and fixed service, api and region")
+				return fmt.Errorf("invalid managed %q scope: use read-only discovery, fixed service/api/region, or explicit empty bindings for personal call_api writes", scope.Tool)
 			}
 			info := safety.CommandInfo{Product: service, ProductAliases: safetyServiceAliases(service), Action: api}
 			if scope.Effect == "read" && managedReadPolicy.Check(info).Action != safety.ActionAllow && !safety.IsSensitiveRead(info) {

@@ -99,6 +99,9 @@ func (i *volcengineMCPInvoker) CallAPI(ctx context.Context, serviceName, action,
 			return nil, err
 		}
 	} else if metadata.delegation != nil {
+		if metadata.delegation.Binding("service") == "" {
+			return nil, fmt.Errorf("dynamic calls require personal device login")
+		}
 		// Pin the explicit account before consuming this operation's approval.
 		managed, err = managedStaticCredentials()
 		if err != nil {

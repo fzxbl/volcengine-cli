@@ -58,6 +58,12 @@ func paramsDigest(params map[string]interface{}) string {
 	return hex.EncodeToString(sum[:8])
 }
 
+// Reject before requesting a personal login, and again at approval time.
+func sensitiveManagedArguments(params map[string]any, signed []byte) bool {
+	raw := string(signed)
+	return len(params) != 0 && !reflect.DeepEqual(params, sanitizeDebugValue(params)) || redactSensitiveText(raw) != raw
+}
+
 func (c *feishuConfirmer) Confirm(ctx context.Context, op confirmOperation) (bool, error) {
 	ev := confirmAuditEvent{
 		Requester:    op.Requester,
@@ -94,8 +100,7 @@ func (c *feishuConfirmer) Confirm(ctx context.Context, op confirmOperation) (boo
 		ev.EnforcedBy = "delegation"
 		// The generic template must display the exact signed arguments. Do not
 		// pass values the original card would redact to that template.
-		raw := string(d.Arguments())
-		if (len(op.Params) != 0 && !reflect.DeepEqual(op.Params, sanitizeDebugValue(op.Params))) || redactSensitiveText(raw) != raw {
+		if sensitiveManagedArguments(op.Params, d.Arguments()) {
 			return reject("rejected", errors.New("sensitive arguments cannot be displayed for confirmation"))
 		}
 		receipt, err := d.Claim(ctx, c.timeout, nil)

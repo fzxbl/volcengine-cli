@@ -385,7 +385,7 @@ func runMCPHTTP(ctx context.Context, listener net.Listener, baseURL string, opti
 			managed = mcp.NewServer(&mcp.Implementation{Name: "volcengine-cli", Version: clientVersion},
 				&mcp.ServerOptions{SupportedProtocolVersions: []string{"2025-11-25"}})
 			registrar := mcpServerRegistrar{managed: managed, client: options.confirmClient, allowed: dependencies.allowed}
-			registerMCPTools(registrar, rootSupport, invoker, nil, nil, nil, dependencies.requesterMetaKey, dependencies.feishuIdentityType)
+			registerMCPTools(registrar, rootSupport, invoker, docs.New(docsUserAgent(os.LookupEnv)), dependencies.search, nil, dependencies.requesterMetaKey, dependencies.feishuIdentityType)
 			mux.Handle(endpointRoute, confirmclient.ManagedHTTP(managed, options.StaticToken))
 			break
 		}

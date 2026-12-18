@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/ThinkInAIXYZ/go-mcp/protocol"
@@ -35,7 +36,15 @@ func (r mcpServerRegistrar) RegisterTool(tool *protocol.Tool, handler mcpToolHan
 		r.server.RegisterTool(tool, r.verifyCall(tool.Name, handler))
 		return
 	}
-	if tool.Name != "call_api" {
+	if r.client == nil || !slices.ContainsFunc(r.client.Scopes, func(scope confirmclient.Scope) bool {
+		return scope.Tool == tool.Name
+	}) {
+		return
+	}
+	schema := tool.RawInputSchema
+	if tool.Name == "call_api" {
+		schema = mcpCallAPIInputSchema("")
+	} else if !managedDiscoveryTool(tool.Name) {
 		return
 	}
 	// The official SDK owns the stateful transport and elicitation. Reuse
@@ -43,7 +52,11 @@ func (r mcpServerRegistrar) RegisterTool(tool *protocol.Tool, handler mcpToolHan
 	call := r.verifyCall(tool.Name, handler)
 	r.managed.AddTool(&mcp.Tool{
 		Name: tool.Name, Title: tool.Annotations.Title, Description: tool.Description,
-		InputSchema: mcpCallAPIInputSchema(""),
+		InputSchema: schema,
+		Annotations: &mcp.ToolAnnotations{
+			ReadOnlyHint: tool.Name != "call_api", IdempotentHint: tool.Name != "call_api",
+			OpenWorldHint: tool.Annotations.OpenWorldHint, DestructiveHint: tool.Annotations.DestructiveHint,
+		},
 	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		out, err := call(confirmclient.WithSession(ctx, req.Session), &protocol.CallToolRequest{
 			Name: req.Params.Name, RawArguments: req.Params.Arguments, Meta: req.Params.Meta,
@@ -55,7 +68,7 @@ func (r mcpServerRegistrar) RegisterTool(tool *protocol.Tool, handler mcpToolHan
 		for _, item := range out.Content {
 			text, ok := item.(*protocol.TextContent)
 			if !ok {
-				return nil, fmt.Errorf("unexpected call_api response")
+				return nil, fmt.Errorf("unexpected %s response", tool.Name)
 			}
 			result.Content = append(result.Content, &mcp.TextContent{Text: text.Text})
 		}
@@ -77,66 +90,92 @@ func (r mcpServerRegistrar) verifyCall(tool string, next mcpToolHandler) mcpTool
 		if _, ok := r.allowed[d.IdentityID()]; !ok || !validTrustedID(d.IdentityID()) {
 			return mcpErrorResult(fmt.Errorf("requester is not in the managed allowlist")), nil
 		}
-		if tool != "call_api" || d.Binding("service") == "" || d.Binding("api") == "" ||
-			!mcpRegionPattern.MatchString(d.Binding("region")) || mcpRequestMetadataFromContext(ctx).Credentials != nil {
-			return mcpErrorResult(fmt.Errorf("managed call requires fixed service, api and region and no credential override")), nil
+		if mcpRequestMetadataFromContext(ctx).Credentials != nil {
+			return mcpErrorResult(fmt.Errorf("managed calls forbid credential overrides")), nil
 		}
 		// Decode only the authenticated canonical object. Never trust an alternate
 		// decoded map, per-request credential header, requester or recipient.
 		input := &protocol.CallToolRequest{Name: tool, RawArguments: d.Arguments()}
 		dec := json.NewDecoder(bytes.NewReader(input.RawArguments))
-		dec.UseNumber()
+		if tool == "call_api" {
+			dec.UseNumber() // Preserve signed cloud parameters, including large integers.
+		} else if !managedDiscoveryTool(tool) || d.IsWrite() || d.LocalUserID() == "" {
+			return mcpErrorResult(fmt.Errorf("invalid managed discovery scope")), nil
+		}
 		if err := dec.Decode(&input.Arguments); err != nil {
 			return mcpErrorResult(fmt.Errorf("invalid signed arguments")), nil
 		}
-		count, _ := input.Arguments["countAllPages"].(bool)
-		if count {
-			params, _ := input.Arguments["parameters"].(map[string]any)
-			if !d.IsWrite() || d.Binding("service") != "ecs" || d.Binding("api") != "DescribeInstances" || !validCountParams(params) {
-				return mcpErrorResult(fmt.Errorf("countAllPages requires confirmed DescribeInstances with supported filters and no cursor")), nil
+		meta := mcpRequestMetadata{delegation: d, Requester: d.IdentityID(), Recipient: d.UserID()}
+		if tool == "call_api" {
+			if err := validateManagedAPIArguments(d, input.Arguments); err != nil {
+				return mcpErrorResult(err), nil
 			}
-		}
-		for key, value := range input.Arguments {
-			switch key {
-			case "countAllPages":
-				if _, ok := value.(bool); !ok {
-					return mcpErrorResult(fmt.Errorf("countAllPages must be boolean")), nil
-				}
-			case "service", "api", "region":
-				// Exact string bindings were checked by Verify.
-			case "parameters":
-				params, ok := value.(map[string]any)
-				if !ok {
-					return mcpErrorResult(fmt.Errorf("parameters must be an object")), nil
-				}
-				// The SDK appends arbitrary parameter keys to the query and
-				// cannot serialize null form values. Keep routing unambiguous.
-				for field, param := range params {
-					switch strings.ToLower(strings.TrimSpace(field)) {
-					case "nexttoken":
-						if d.Binding("service") == "ecs" && d.Binding("api") == "DescribeInstances" {
-							return mcpErrorResult(fmt.Errorf("caller pagination cursors are not allowed for managed ECS")), nil
-						}
-					case "action", "version":
-						return mcpErrorResult(fmt.Errorf("reserved API parameter")), nil
-					case "region", "regionid":
-						if param != d.Binding("region") {
-							return mcpErrorResult(fmt.Errorf("region differs from signed scope")), nil
-						}
-					}
-					if param == nil {
-						return mcpErrorResult(fmt.Errorf("null API parameter")), nil
-					}
-				}
-			default:
-				return mcpErrorResult(fmt.Errorf("unexpected managed argument")), nil
-			}
+			meta.countAllPages, _ = input.Arguments["countAllPages"].(bool)
 		}
 		ctx, cancel := context.WithDeadline(ctx, d.Deadline())
 		defer cancel()
-		meta := mcpRequestMetadata{countAllPages: count, delegation: d, Requester: d.IdentityID(), Recipient: d.UserID()}
 		return next(context.WithValue(ctx, mcpRequestMetadataContextKey{}, meta), input)
 	}
+}
+
+func validateManagedAPIArguments(d *confirmclient.Delegation, args map[string]any) error {
+	if d.Binding("service") == "" && (!d.IsWrite() || d.LocalUserID() == "") {
+		return fmt.Errorf("dynamic calls require a personal write delegation")
+	}
+	service, _ := args["service"].(string)
+	api, _ := args["api"].(string)
+	region, _ := args["region"].(string)
+	if !rootSupport.IsValidAction(service, api) || !mcpRegionPattern.MatchString(region) {
+		return fmt.Errorf("signed service, api and region required")
+	}
+	// In personal mode the target comes from the signed arguments. Fixed
+	// scopes have already been matched against those same arguments by Verify.
+	instances := service == "ecs" && api == "DescribeInstances"
+	for key, value := range args {
+		switch key {
+		case "service", "api", "region":
+			// Already validated against the signed target.
+		case "countAllPages":
+			count, ok := value.(bool)
+			if !ok {
+				return fmt.Errorf("countAllPages must be boolean")
+			}
+			params, _ := args["parameters"].(map[string]any)
+			if count && (!d.IsWrite() || !instances || !validCountParams(params)) {
+				return fmt.Errorf("countAllPages requires confirmed DescribeInstances with supported filters and no cursor")
+			}
+		case "parameters":
+			params, ok := value.(map[string]any)
+			if !ok {
+				return fmt.Errorf("parameters must be an object")
+			}
+			if sensitiveManagedArguments(params, d.Arguments()) {
+				return fmt.Errorf("sensitive arguments cannot be displayed for confirmation")
+			}
+			// The SDK appends arbitrary parameter keys to the query and
+			// cannot serialize null form values. Keep routing unambiguous.
+			for field, param := range params {
+				switch strings.ToLower(strings.TrimSpace(field)) {
+				case "nexttoken":
+					if instances {
+						return fmt.Errorf("caller pagination cursors are not allowed for managed ECS")
+					}
+				case "action", "version":
+					return fmt.Errorf("reserved API parameter")
+				case "region", "regionid":
+					if param != region {
+						return fmt.Errorf("region differs from signed scope")
+					}
+				}
+				if param == nil {
+					return fmt.Errorf("null API parameter")
+				}
+			}
+		default:
+			return fmt.Errorf("unexpected managed argument")
+		}
+	}
+	return nil
 }
 
 type mcpAPIInvoker interface {

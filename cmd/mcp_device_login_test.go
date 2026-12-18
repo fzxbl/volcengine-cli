@@ -18,6 +18,7 @@ import (
 	"github.com/fzxbl/mcp-toolify/confirmclient"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/redis/go-redis/v9"
+	"github.com/volcengine/volcengine-cli/internal/safety"
 )
 
 func TestMCPDeviceLoginIsolation(t *testing.T) {
@@ -590,6 +591,11 @@ func TestManagedDeviceLogin(t *testing.T) {
 	const baseURL = "https://signin.volcengine.com/authorize/oauth/device"
 	for _, tc := range []struct{ name, want string }{
 		{"approved", "start url poll poll confirm cloud"},
+		{"personal", "start url poll form claim cloud"},
+		{"personal count", "start url poll form claim cloud cloud"},
+		{"personal declined", "start url poll form"},
+		{"personal denied by policy", ""},
+		{"claim denied", "start url poll form claim"},
 		{"unsafe link", "start"},
 		{"undelivered", "start url"},
 		{"declined", "start url"},
@@ -604,11 +610,29 @@ func TestManagedDeviceLogin(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), timeout)
 			defer cancel()
-			req := managedTestRequest(managedTestArgs, "write")
+			args := managedTestArgs
+			switch tc.name {
+			case "personal":
+				args = `{"api":"DescribeImages","region":"cn-shanghai","service":"ecs"}`
+			case "personal count":
+				args = `{"api":"DescribeInstances","countAllPages":true,"parameters":{"MaxResults":1,"ProjectName":"payments"},"region":"cn-shanghai","service":"ecs"}`
+			case "personal denied by policy":
+				t.Setenv(safety.EnvPolicyEnabled, "true")
+				t.Setenv(safety.EnvPolicyRules, "*:*=deny")
+			}
+			req := managedTestRequest(args, "write")
 			var mu sync.Mutex
 			var trace []string
 			session := testElicitor(func(ctx context.Context, p *mcp.ElicitParams) (*mcp.ElicitResult, error) {
 				mu.Lock()
+				if p.Mode == "form" {
+					trace = append(trace, "form")
+					mu.Unlock()
+					if tc.name == "personal declined" {
+						return &mcp.ElicitResult{Action: "decline"}, nil
+					}
+					return &mcp.ElicitResult{Action: "accept", Content: map[string]any{"approve": true}}, nil
+				}
 				trace = append(trace, "url")
 				mu.Unlock()
 				if p.Mode != "url" || p.ElicitationID == "" || p.URL != baseURL+"?trace_id=sample&user_code=human" || p.RequestedSchema != nil {
@@ -657,10 +681,40 @@ func TestManagedDeviceLogin(t *testing.T) {
 					}
 					data, _ := json.Marshal(STSCredentials{AccessKeyID: "signed", SecretAccessKey: "secret", SessionToken: "session"})
 					json.NewEncoder(w).Encode(ConsoleTokenResponse{AccessToken: string(data), ExpiresIn: 900, RefreshToken: "private-refresh"})
+				case "POST /v1/confirmations/op/claim":
+					trace = append(trace, "claim")
+					if tc.name == "claim denied" {
+						w.WriteHeader(http.StatusForbidden)
+						return
+					}
+					digest := fmt.Sprintf("sha256:%x", sha256.Sum256(req.RawArguments))
+					json.NewEncoder(w).Encode(map[string]any{"confirmationId": "cid", "operationId": "op", "effect": "EXECUTE", "digest": digest, "state": "CONFIRMED", "expiresAt": time.Now().Add(time.Minute)})
 				case "POST /", "GET /":
 					trace = append(trace, "cloud")
 					if !strings.Contains(r.Header.Get("Authorization"), "Credential=signed/") || r.Header.Get("X-Security-Token") != "session" {
 						t.Error("cloud call did not use the authenticated session")
+					}
+					if tc.name == "personal" {
+						if r.FormValue("Action") != "DescribeImages" || !strings.Contains(r.Header.Get("Authorization"), "/cn-shanghai/ecs/") {
+							t.Error("personal call ignored the signed target")
+						}
+						fmt.Fprint(w, `{"ResponseMetadata":{"RequestId":"req"},"Result":{"Images":[]}}`)
+						return
+					}
+					if tc.name == "personal count" {
+						if r.FormValue("Action") != "DescribeInstances" || r.FormValue("ProjectName") != "payments" || r.FormValue("MaxResults") != "1" {
+							t.Error("personal scan changed the signed query")
+						}
+						switch r.FormValue("NextToken") {
+						case "":
+							fmt.Fprint(w, `{"ResponseMetadata":{"RequestId":"req1"},"Result":{"Instances":[{"InstanceId":"private-1"}],"NextToken":"private-cursor"}}`)
+						case "private-cursor":
+							fmt.Fprint(w, `{"ResponseMetadata":{"RequestId":"req2"},"Result":{"Instances":[{"InstanceId":"private-2"}]}}`)
+						default:
+							t.Error("unexpected cursor")
+							w.WriteHeader(http.StatusBadRequest)
+						}
+						return
 					}
 					fmt.Fprint(w, `{"ResponseMetadata":{"RequestId":"req","Action":"DescribeInstances","Service":"ecs"},"Result":{"Instances":[]}}`)
 				default:
@@ -672,11 +726,16 @@ func TestManagedDeviceLogin(t *testing.T) {
 			t.Setenv("VOLCENGINE_ENDPOINT", server.URL)
 			mr := miniredis.RunT(t)
 			inv := managedDeviceReplica(t, mr, server.URL)
-			inv.confirmer = deviceApproval(func() {
-				mu.Lock()
-				defer mu.Unlock()
-				trace = append(trace, "confirm")
-			})
+			personal := strings.HasPrefix(tc.name, "personal") || tc.name == "claim denied"
+			if personal {
+				inv.deviceLogin.managed.Scopes[0].Bindings = map[string]string{}
+			} else {
+				inv.confirmer = deviceApproval(func() {
+					mu.Lock()
+					defer mu.Unlock()
+					trace = append(trace, "confirm")
+				})
+			}
 			reg := &recordingMCPRegistrar{}
 			registerMCPTools(reg, rootSupport, inv, nil, nil, nil, defaultMCPRequesterMetaKey, "user_id")
 			d := inv.deviceLogin
@@ -684,7 +743,7 @@ func TestManagedDeviceLogin(t *testing.T) {
 			result, err := handler(confirmclient.WithSession(ctx, session), req)
 			mu.Lock()
 			defer mu.Unlock()
-			success := tc.name == "approved"
+			success := strings.HasSuffix(tc.want, "cloud")
 			if err != nil || result.IsError == success || strings.Join(trace, " ") != tc.want {
 				t.Fatalf("trace=%v, want %q, err=%v", trace, tc.want, err)
 			}
@@ -695,7 +754,7 @@ func TestManagedDeviceLogin(t *testing.T) {
 				}
 			}
 			keys := mr.Keys()
-			if success {
+			if success || tc.name == "claim denied" || tc.name == "personal declined" {
 				if len(keys) != 1 || mr.TTL(keys[0]) < deviceSessionLifetime-10*time.Second || mr.TTL(keys[0]) > deviceSessionLifetime {
 					t.Fatal("expected exactly one 12-hour grant")
 				}

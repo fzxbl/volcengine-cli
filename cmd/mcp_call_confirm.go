@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 
 	"github.com/volcengine/volcengine-cli/internal/safety"
@@ -33,7 +34,14 @@ func (i *volcengineMCPInvoker) enforceMCPSafety(ctx context.Context, policy *saf
 	metadata := mcpRequestMetadataFromContext(ctx)
 	decision := mcpSafetyAction(policy, info, metadata)
 	if d := metadata.delegation; d != nil && decision != safety.ActionDeny {
-		if i.confirmer == nil || d.Binding("service") != product || d.Binding("api") != action || d.Binding("region") != region {
+		// Verify already checked fixed scope bindings. Compare the effective
+		// target against the signed arguments in both fixed and personal mode.
+		var target struct {
+			Service, API, Region string
+			CountAllPages        bool
+		}
+		if i.confirmer == nil || d.Tool() != "call_api" || json.Unmarshal(d.Arguments(), &target) != nil ||
+			target.Service != product || target.API != action || target.Region != region || target.CountAllPages != metadata.countAllPages {
 			return fmt.Errorf("operation does not match signed scope")
 		}
 	}
