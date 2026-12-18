@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -58,7 +59,7 @@ func TestMCPDeviceLoginIsolation(t *testing.T) {
 				return
 			}
 			data, _ := json.Marshal(STSCredentials{AccessKeyID: "ak-" + code, SecretAccessKey: "secret", SessionToken: "token-" + code})
-			json.NewEncoder(w).Encode(ConsoleTokenResponse{AccessToken: string(data), ExpiresIn: 60, RefreshToken: "never-store"})
+			json.NewEncoder(w).Encode(ConsoleTokenResponse{AccessToken: string(data), ExpiresIn: 60, RefreshToken: "refresh-" + code})
 		case "/":
 			atomic.AddInt32(&calls, 1)
 
@@ -79,16 +80,7 @@ func TestMCPDeviceLoginIsolation(t *testing.T) {
 	defer server.Close()
 	t.Setenv("VOLCENGINE_ENDPOINT", server.URL)
 	replica := func(ids []string) *volcengineMCPInvoker {
-		db := redis.NewClient(&redis.Options{Addr: mr.Addr(), MaxRetries: -1})
-		t.Cleanup(func() { db.Close() })
-		d, err := newMCPDeviceLogin(mcpCommandOptions{Transport: mcpTransportStreamableHTTP, ConfirmAllowRequesters: ids}, &strongConfirmRuntime{redis: db, store: newRedisPendingStore(db, "test:"), feishu: newFeishuClient("", "", "vecli")})
-		if err != nil {
-			t.Fatal(err)
-		}
-		d.console = NewConsoleOAuthClient(&ConsoleOAuthClientConfig{EndpointURL: server.URL})
-		d.feishu.baseURL = server.URL
-		d.feishu.identityType = "open_id"
-		return &volcengineMCPInvoker{deviceLogin: d, reloadConfig: func() *Configure { panic("accessed shared profile") }}
+		return deviceTestReplica(t, mr, server.URL, ids)
 	}
 	a, b := replica(nil), replica(nil)
 	restricted := replica([]string{"alice"})
@@ -133,7 +125,7 @@ func TestMCPDeviceLoginIsolation(t *testing.T) {
 				}
 			}
 		}
-		if msg["receive_id"] != "ou_"+id || msg["msg_type"] != "interactive" || strings.Contains(msg["content"], "private") || json.Unmarshal([]byte(msg["content"]), &card) != nil || len(card.Elements) != 3 {
+		if msg["receive_id"] != "ou_"+id || !strings.Contains(msg["content"], "12 小时") || msg["msg_type"] != "interactive" || strings.Contains(msg["content"], "private") || json.Unmarshal([]byte(msg["content"]), &card) != nil || len(card.Elements) != 3 {
 			t.Fatalf("incorrect delivery: %v", msg)
 		}
 		link := card.Elements[1].Actions[0].URL
@@ -219,8 +211,13 @@ func TestMCPDeviceLoginIsolation(t *testing.T) {
 	if len(keys) != 2 {
 		t.Fatal(keys)
 	}
+	for _, key := range keys {
+		if ttl := mr.TTL(key); ttl > 12*time.Hour || ttl < 12*time.Hour-10*time.Second {
+			t.Fatalf("initial session TTL: %v", ttl)
+		}
+	}
 	v, _ := mr.Get(keys[0])
-	if strings.Contains(v, "private") || strings.Contains(v, "secret") {
+	if strings.Contains(v, "private") || strings.Contains(v, "secret") || strings.Contains(v, "refresh-") {
 		t.Fatal("unencrypted grant")
 	}
 	mr.Set(keys[1], v)
@@ -228,9 +225,9 @@ func TestMCPDeviceLoginIsolation(t *testing.T) {
 	if err1, err2 := call(a, "alice"), call(b, "bob"); err1 != errDeviceStore && err2 != errDeviceStore {
 		t.Fatal("accepted a copied grant")
 	}
-	mr.FastForward(61 * time.Second)
+	mr.FastForward(12 * time.Hour)
 	if mr.Exists(keys[0]) || mr.Exists(keys[1]) {
-		t.Fatal("credentials persisted beyond STS expiration")
+		t.Fatal("credentials persisted beyond login window")
 	}
 	done := start("alice")
 	click(receive("alice", 3, done), "alice", "approve", "验证授权")
@@ -268,5 +265,202 @@ func TestMCPDeviceLoginIsolation(t *testing.T) {
 	}
 	if calls != 7 {
 		t.Fatalf("unexpected cloud calls: %d", calls)
+	}
+}
+
+func deviceTestReplica(t *testing.T, mr *miniredis.Miniredis, endpoint string, ids []string) *volcengineMCPInvoker {
+	t.Helper()
+	db := redis.NewClient(&redis.Options{Addr: mr.Addr(), MaxRetries: -1})
+	t.Cleanup(func() { db.Close() })
+	d, err := newMCPDeviceLogin(mcpCommandOptions{Transport: mcpTransportStreamableHTTP, ConfirmAllowRequesters: ids}, &strongConfirmRuntime{redis: db, store: newRedisPendingStore(db, "test:"), feishu: newFeishuClient("", "", "vecli")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.console = NewConsoleOAuthClient(&ConsoleOAuthClientConfig{EndpointURL: endpoint})
+	d.feishu.baseURL = endpoint
+	d.feishu.identityType = "open_id"
+	return &volcengineMCPInvoker{deviceLogin: d, reloadConfig: func() *Configure { panic("accessed shared profile") }}
+}
+
+func TestDeviceGrantLifetimes(t *testing.T) {
+	issued := time.Now()
+	access, _ := json.Marshal(STSCredentials{AccessKeyID: "example", SecretAccessKey: "example", SessionToken: "example"})
+	for _, test := range []struct {
+		name                  string
+		refresh               string
+		seconds               int
+		accessTTL, sessionTTL time.Duration
+	}{
+		{"with refresh", "rt", 900, 15 * time.Minute, 12 * time.Hour},
+		{"STS only", "", 900, 15 * time.Minute, 15 * time.Minute},
+		{"long STS", "rt", 86400, 12 * time.Hour, 12 * time.Hour},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var g deviceGrant
+			err := g.setCredentials(&ConsoleTokenResponse{AccessToken: string(access), ExpiresIn: test.seconds, RefreshToken: test.refresh}, issued)
+			if err != nil || g.Expires.Sub(issued) != test.accessTTL || g.SessionExpires.Sub(issued) != test.sessionTTL || g.RefreshToken != test.refresh {
+				t.Fatalf("unexpected lifetimes: %v, %v, err=%v", g.Expires.Sub(issued), g.SessionExpires.Sub(issued), err)
+			}
+		})
+	}
+}
+
+func TestDeviceGrantDeadlineDoesNotSlide(t *testing.T) {
+	issued := time.Now()
+	access, _ := json.Marshal(STSCredentials{AccessKeyID: "ak", SecretAccessKey: "sk", SessionToken: "sts"})
+	resp := &ConsoleTokenResponse{AccessToken: string(access), ExpiresIn: 900, RefreshToken: "rt"}
+	var g deviceGrant
+	for _, offset := range []time.Duration{0, 51 * time.Minute, 12*time.Hour - time.Minute} {
+		if err := g.setCredentials(resp, issued.Add(offset)); err != nil {
+			t.Fatal(err)
+		}
+		if !g.SessionExpires.Equal(issued.Add(12 * time.Hour)) {
+			t.Fatal("refresh moved deadline")
+		}
+	}
+	if !g.Expires.Equal(g.SessionExpires) {
+		t.Fatal("last STS outlives the login")
+	}
+	if err := g.setCredentials(resp, g.SessionExpires); err == nil {
+		t.Fatal("refresh accepted at 12-hour cutoff")
+	}
+}
+
+func TestMCPDeviceLoginRefresh(t *testing.T) {
+	t.Setenv("VOLCENGINE_MCP_DEVICE_KEY", base64.StdEncoding.EncodeToString(make([]byte, 32)))
+	t.Setenv("VOLCENGINE_LOGIN_HEADERS", "")
+	mr := miniredis.RunT(t)
+	var refreshes, logins int32
+	started, release := make(chan struct{}), make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == consoleDeviceAuthorizationPath {
+			atomic.AddInt32(&logins, 1)
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, `{"error":"test_stop"}`)
+			return
+		}
+		if r.URL.Path != consoleTokenPath || r.FormValue("grant_type") != "refresh_token" || r.FormValue("client_id") != ConsoleClientIDCrossDevice || r.FormValue("scope") != scopeAllAll || r.FormValue("device_code") != "" {
+			t.Error("unexpected refresh request")
+			w.WriteHeader(400)
+			return
+		}
+		n := atomic.AddInt32(&refreshes, 1)
+		rt := r.FormValue("refresh_token")
+		if (n == 1 && rt != "original-refresh") || (n > 1 && rt != "rotated-refresh") {
+			t.Error("wrong refresh token")
+		}
+		resp := ConsoleTokenResponse{ExpiresIn: 900}
+		switch n {
+		case 1:
+			close(started)
+			select {
+			case <-release:
+			case <-time.After(3 * time.Second):
+				t.Error("refresh blocked")
+			}
+			resp.RefreshToken = "rotated-refresh"
+		case 2:
+			// A transport/service failure must not discard the usable refresh token.
+			w.WriteHeader(503)
+			fmt.Fprint(w, `{"error":"server_error","error_description":"sensitive"}`)
+			return
+		case 3:
+			// OAuth may omit refresh_token; retain the rotated one.
+		case 4:
+			w.WriteHeader(400)
+			fmt.Fprint(w, `{"error":"invalid_grant","error_description":"sensitive"}`)
+			return
+		default:
+			t.Error("unexpected additional refresh")
+			w.WriteHeader(500)
+			return
+		}
+		access, _ := json.Marshal(STSCredentials{AccessKeyID: fmt.Sprintf("new-%d", n), SecretAccessKey: "example", SessionToken: "sample-session"})
+		resp.AccessToken = string(access)
+		json.NewEncoder(w).Encode(resp)
+	}))
+	defer server.Close()
+	a, b := deviceTestReplica(t, mr, server.URL, nil).deviceLogin, deviceTestReplica(t, mr, server.URL, nil).deviceLogin
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	ctx = context.WithValue(ctx, mcpRequestMetadataContextKey{}, mcpRequestMetadata{Recipient: "ou_alice"})
+	key := fmt.Sprintf("%s%x", a.prefix, sha256.Sum256([]byte(`["alice","open_id","ou_alice"]`)))
+	// A second session arrives 51 minutes after the initial 15-minute STS.
+	const remaining = 12*time.Hour - 51*time.Minute
+	until := time.Now().Add(remaining)
+	g := deviceGrant{LoginID: "login-a", SessionExpires: until, STS: &STSCredentials{AccessKeyID: "old"}, RefreshToken: "original-refresh"}
+	mr.Set(key, "seed")
+	expireSTS := func(grant deviceGrant) {
+		t.Helper()
+		grant.Expires = time.Now().Add(-36 * time.Minute)
+		old, err := mr.Get(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = a.saveGrant(ctx, key, old, &grant); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expireSTS(g)
+	if _, err := a.resolveGrant(ctx, "alice", "other-login"); err != errDeviceExpired {
+		t.Fatal("approval accepted under another login")
+	}
+
+	type result struct {
+		grant *deviceGrant
+		err   error
+	}
+	results := make(chan result, 2)
+	run := func(d *mcpDeviceLogin, pin string) {
+		grant, err := d.resolveGrant(ctx, "alice", pin)
+		results <- result{grant, err}
+	}
+	go run(a, g.LoginID)
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("refresh did not start")
+	}
+	go run(b, "")
+	// Exercise a cancelled waiter without cancelling the original refresh.
+	short, stop := context.WithTimeout(ctx, 30*time.Millisecond)
+	defer stop()
+	if _, err := b.authorize(short, "alice"); err != context.DeadlineExceeded {
+		t.Fatalf("waiter: %v", err)
+	}
+	close(release)
+	for j := 0; j < 2; j++ {
+		r := <-results
+		if r.err != nil || r.grant.STS.AccessKeyID != "new-1" || r.grant.RefreshToken != "rotated-refresh" || !r.grant.SessionExpires.Equal(until) || r.grant.LoginID != g.LoginID {
+			t.Fatalf("replicas did not share the refreshed grant: %v", r.err)
+		}
+		g = *r.grant
+	}
+	if atomic.LoadInt32(&refreshes) != 1 || atomic.LoadInt32(&logins) != 0 {
+		t.Fatal("duplicate refresh or login")
+	}
+	ciphertext, _ := mr.Get(key)
+	if strings.Contains(ciphertext, "rotated-refresh") || strings.Contains(ciphertext, "sample-session") {
+		t.Fatal("plaintext Redis credentials")
+	}
+	if ttl := mr.TTL(key); ttl > remaining || ttl < remaining-10*time.Second {
+		t.Fatalf("sliding session TTL: %v", ttl)
+	}
+
+	expireSTS(g)
+	if _, err := a.authorize(ctx, "alice"); err == nil || strings.Contains(err.Error(), "sensitive") || !mr.Exists(key) {
+		t.Fatal("transient failure leaked details, lost grant or used stale credentials")
+	}
+	next, err := b.authorize(ctx, "alice")
+	if err != nil || next.RefreshToken != "rotated-refresh" || next.STS.AccessKeyID != "new-3" || !next.SessionExpires.Equal(until) {
+		t.Fatalf("refresh retry or token retention failed: %v", err)
+	}
+	expireSTS(*next)
+	if _, err := a.authorize(ctx, "alice"); err == nil || !strings.Contains(err.Error(), "could not start") || strings.Contains(err.Error(), "sensitive") || mr.Exists(key) || atomic.LoadInt32(&logins) != 1 {
+		t.Fatalf("invalid_grant should start fresh device login: %v", err)
+	}
+	if _, err := a.resolveGrant(ctx, "alice", g.LoginID); err != errDeviceExpired || atomic.LoadInt32(&logins) != 1 {
+		t.Fatal("missing pinned grant prompted for new login during approval")
 	}
 }

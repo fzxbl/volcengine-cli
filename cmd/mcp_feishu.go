@@ -212,7 +212,7 @@ func deviceLoginCard(template string, elements ...interface{}) map[string]interf
 }
 
 func buildDeviceLoginCard(token, ns, link string, deadline time.Time) map[string]interface{} {
-	text := fmt.Sprintf("仅在你本人发起调用时授权，请勿转发链接。授权后，MCP 可在临时凭证有效期内以所选云账号的权限调用 API。\n\n请在 %s 前打开链接，核对账号并完成授权，再返回此卡点击「已授权」。验证成功后将继续原调用。", deadline.In(time.FixedZone("CST", 8*3600)).Format("15:04:05（北京时间）"))
+	text := fmt.Sprintf("仅在你本人发起调用时授权，请勿转发链接。授权后，MCP 可在你的不同会话中以所选云账号的权限调用 API，并按需刷新临时凭证。授权最长有效 12 小时，从首次授权成功时起算。\n\n请在 %s 前打开链接，核对账号并完成授权，再返回此卡点击「已授权」。验证成功后将继续原调用。", deadline.In(time.FixedZone("CST", 8*3600)).Format("15:04:05（北京时间）"))
 	return deviceLoginCard("blue",
 		map[string]interface{}{"tag": "div", "text": map[string]string{"tag": "plain_text", "content": text}},
 		map[string]interface{}{"tag": "action", "actions": []interface{}{

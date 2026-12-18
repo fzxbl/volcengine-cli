@@ -109,7 +109,13 @@ func (i *volcengineMCPInvoker) CallAPI(ctx context.Context, serviceName, action,
 	if i.deviceLogin != nil {
 		// Pin this grant across human approval. Never switch users or fall back.
 		if !time.Now().Before(grant.Expires) {
-			return nil, fmt.Errorf("device login expired during approval; retry call_api")
+			if grant.LoginID == "" || !time.Now().Before(grant.SessionExpires) {
+				return nil, errDeviceExpired
+			}
+			grant, err = i.deviceLogin.resolveGrant(ctx, metadata.Requester, grant.LoginID)
+			if err != nil {
+				return nil, err
+			}
 		}
 		client, err = i.staticClient(callRegion, grant.STS, "device-login")
 	} else if managed != nil {
