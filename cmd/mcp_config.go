@@ -34,8 +34,9 @@ type mcpCredentials struct {
 }
 
 type mcpRequestMetadata struct {
-	delegation  *confirmclient.Delegation
-	Credentials *mcpCredentials
+	countAllPages bool // verified managed call_api option, never a request header
+	delegation    *confirmclient.Delegation
+	Credentials   *mcpCredentials
 	// Requester is the trusted upstream-supplied requester identity (e.g. a
 	// feishu open_id). It is default-trusted and empty when absent or invalid.
 	Requester string

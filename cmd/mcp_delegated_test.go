@@ -10,8 +10,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -84,6 +86,9 @@ func TestManagedConfirmBeforeCloud(t *testing.T) {
 	t.Setenv(safety.EnvSkipConfirm, "true")
 	for _, tc := range []struct{ name, effect, rule, want string }{
 		{"write", "write", "allow", "form claim cloud"},
+		{"count all pages", "write", "allow", "form claim cloud cloud"},
+		{"count with read grant", "read", "allow", ""},
+		{"count with caller cursor", "write", "allow", ""},
 		{"ambiguous cloud result", "write", "allow", "form claim cloud"},
 		{"read", "read", "allow", "cloud"},
 		{"read requiring approval", "read", "confirm", "form claim cloud"},
@@ -103,6 +108,13 @@ func TestManagedConfirmBeforeCloud(t *testing.T) {
 			record := func(s string) { mu.Lock(); defer mu.Unlock(); trace = append(trace, s) }
 			expiry := time.Now().Add(time.Minute)
 			args := managedTestArgs
+			switch tc.name {
+			case "count all pages", "count with read grant", "count with caller cursor":
+				args = `{"api":"DescribeInstances","countAllPages":true,"parameters":{"MaxResults":1,"ProjectName":"payments","Status":"RUNNING"},"region":"cn-beijing","service":"ecs"}`
+				if tc.name == "count with caller cursor" {
+					args = strings.Replace(args, `"ProjectName"`, `"NextToken":"external","ProjectName"`, 1)
+				}
+			}
 			if tc.name == "redacted field" {
 				args = strings.Replace(args, `"MaxResults":1`, `"Detail":{"SecretKey":"hidden"}`, 1)
 			}
@@ -146,6 +158,7 @@ func TestManagedConfirmBeforeCloud(t *testing.T) {
 				json.NewEncoder(w).Encode(map[string]any{"confirmationId": "cid", "operationId": "op", "effect": "EXECUTE", "digest": digest, "state": "CONFIRMED", "expiresAt": expiry})
 			}))
 			defer infra.Close()
+			var page atomic.Int32
 			cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				record("cloud")
 				if !strings.Contains(r.Header.Get("Authorization"), "Credential=ak-test/") || r.Header.Get("X-Security-Token") != "test-session" {
@@ -161,6 +174,32 @@ func TestManagedConfirmBeforeCloud(t *testing.T) {
 					t.Errorf("unexpected cloud input %v", r.Form)
 				}
 				w.Header().Set("Content-Type", "application/json")
+				const firstPage = `{"ResponseMetadata":{"RequestId":"req1"},"Result":{"Instances":[{"InstanceId":"private-1"}],"NextToken":"opaque+/=="}}`
+				if tc.name == "read" {
+					fmt.Fprint(w, firstPage)
+					return
+				}
+				if tc.name == "count all pages" {
+					if r.Form.Get("ProjectName") != "payments" || r.Form.Get("Status") != "RUNNING" || r.Form.Has("countAllPages") {
+						t.Errorf("unexpected page filters %v", r.Form)
+					}
+					switch page.Add(1) {
+					case 1:
+						if r.Form.Has("NextToken") {
+							t.Error("first page must not supply a cursor")
+						}
+						fmt.Fprint(w, firstPage)
+					case 2:
+						if r.Form.Get("NextToken") != "opaque+/==" {
+							t.Error("second page must use the cloud cursor verbatim")
+						}
+						fmt.Fprint(w, `{"ResponseMetadata":{"RequestId":"req2"},"Result":{"Instances":[{"InstanceId":"private-2"}]}}`)
+					default:
+						t.Error("unexpected extra page")
+						w.WriteHeader(http.StatusBadRequest)
+					}
+					return
+				}
 				fmt.Fprint(w, `{"ResponseMetadata":{"RequestId":"req","Action":"DescribeInstances","Version":"2020-04-01","Service":"ecs","Region":"cn-beijing"},"Result":{"Instances":[]}}`)
 			}))
 			defer cloud.Close()
@@ -206,6 +245,27 @@ func TestManagedConfirmBeforeCloud(t *testing.T) {
 			if err != nil || result.IsError != wantError || strings.Join(trace, " ") != tc.want {
 				raw, _ := json.Marshal(result)
 				t.Fatalf("calls %v, want %q, result %s, err %v", trace, tc.want, raw, err)
+			}
+			if tc.name == "count all pages" || tc.name == "read" {
+				if len(result.Content) != 1 {
+					t.Fatalf("expected one JSON result, got %d content blocks", len(result.Content))
+				}
+				text := result.Content[0].(*protocol.TextContent).Text
+				var got map[string]any
+				if err := json.Unmarshal([]byte(text), &got); err != nil {
+					t.Fatal(err)
+				}
+				if tc.name == "count all pages" {
+					want := map[string]any{"Result": map[string]any{"TotalCount": float64(2), "Pages": float64(2)}}
+					if !reflect.DeepEqual(got, want) {
+						t.Fatalf("expected only the aggregate, got %+v", got)
+					}
+				} else {
+					page, _ := got["Result"].(map[string]any)
+					if page["HasMore"] != true || page["Instances"] == nil || strings.Contains(text, "NextToken") || strings.Contains(text, "opaque+/==") {
+						t.Error("single-page result must keep instances and signal more pages without revealing the cursor")
+					}
+				}
 			}
 			if strings.Contains(tc.want, "form") && (len(audit.events) != 1 || audit.events[0].Requester != "alice" || audit.events[0].EnforcedBy != "delegation" || (audit.events[0].Decision == "approved") != executed) {
 				t.Fatalf("audit %+v", audit.events)

@@ -130,12 +130,42 @@ func (i *volcengineMCPInvoker) CallAPI(ctx context.Context, serviceName, action,
 		return nil, err
 	}
 
+	if metadata.countAllPages {
+		if metadata.delegation == nil || !metadata.delegation.IsWrite() || i.confirmer == nil || serviceName != "ecs" || action != "DescribeInstances" {
+			return nil, fmt.Errorf("invalid aggregate operation")
+		}
+		// The signed operation covers the entire count. Each continuation
+		// uses the same login and approved filters, never a model-provided cursor.
+		return countInstances(ctx, parameters, func(page map[string]any) (*map[string]any, error) {
+			if i.deviceLogin != nil && page["NextToken"] != nil {
+				if grant.LoginID == "" {
+					return nil, errDeviceExpired
+				}
+				updated, err := i.deviceLogin.resolveGrant(ctx, metadata.Requester, grant.LoginID)
+				if err != nil {
+					return nil, err
+				}
+				client, err = i.staticClient(callRegion, updated.STS, "device-login")
+				if err != nil {
+					return nil, err
+				}
+			}
+			return callAPIWithClientContext(ctx, client.sdk, serviceName, action, page, false)
+		})
+	}
 	output, err := callAPIWithClientContext(ctx, client.sdk, serviceName, action, parameters, false)
 	if err != nil {
 		return nil, formatActionError(err)
 	}
 	if output == nil {
 		return map[string]interface{}{}, nil
+	}
+	if metadata.delegation != nil && serviceName == "ecs" && action == "DescribeInstances" {
+		if result, ok := (*output)["Result"].(map[string]any); ok {
+			cursor, _ := result["NextToken"].(string)
+			delete(result, "NextToken")
+			result["HasMore"] = cursor != ""
+		}
 	}
 	return *output, nil
 }

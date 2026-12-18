@@ -89,8 +89,19 @@ func (r mcpServerRegistrar) verifyCall(tool string, next mcpToolHandler) mcpTool
 		if err := dec.Decode(&input.Arguments); err != nil {
 			return mcpErrorResult(fmt.Errorf("invalid signed arguments")), nil
 		}
+		count, _ := input.Arguments["countAllPages"].(bool)
+		if count {
+			params, _ := input.Arguments["parameters"].(map[string]any)
+			if !d.IsWrite() || d.Binding("service") != "ecs" || d.Binding("api") != "DescribeInstances" || !validCountParams(params) {
+				return mcpErrorResult(fmt.Errorf("countAllPages requires confirmed DescribeInstances with supported filters and no cursor")), nil
+			}
+		}
 		for key, value := range input.Arguments {
 			switch key {
+			case "countAllPages":
+				if _, ok := value.(bool); !ok {
+					return mcpErrorResult(fmt.Errorf("countAllPages must be boolean")), nil
+				}
 			case "service", "api", "region":
 				// Exact string bindings were checked by Verify.
 			case "parameters":
@@ -102,6 +113,10 @@ func (r mcpServerRegistrar) verifyCall(tool string, next mcpToolHandler) mcpTool
 				// cannot serialize null form values. Keep routing unambiguous.
 				for field, param := range params {
 					switch strings.ToLower(strings.TrimSpace(field)) {
+					case "nexttoken":
+						if d.Binding("service") == "ecs" && d.Binding("api") == "DescribeInstances" {
+							return mcpErrorResult(fmt.Errorf("caller pagination cursors are not allowed for managed ECS")), nil
+						}
 					case "action", "version":
 						return mcpErrorResult(fmt.Errorf("reserved API parameter")), nil
 					case "region", "regionid":
@@ -119,7 +134,7 @@ func (r mcpServerRegistrar) verifyCall(tool string, next mcpToolHandler) mcpTool
 		}
 		ctx, cancel := context.WithDeadline(ctx, d.Deadline())
 		defer cancel()
-		meta := mcpRequestMetadata{delegation: d, Requester: d.IdentityID(), Recipient: d.UserID()}
+		meta := mcpRequestMetadata{countAllPages: count, delegation: d, Requester: d.IdentityID(), Recipient: d.UserID()}
 		return next(context.WithValue(ctx, mcpRequestMetadataContextKey{}, meta), input)
 	}
 }
@@ -152,6 +167,7 @@ func mcpCallAPIInputSchema(approvalDescription string) json.RawMessage {
 	}
 	if approvalDescription == "" {
 		delete(schema.Properties, "yes")
+		schema.Properties["countAllPages"] = property{Type: "boolean", Description: "For a confirmed ECS DescribeInstances count, scan all matching pages. Returns only TotalCount and Pages."}
 		schema.Required = append(schema.Required, "region")
 	}
 	// This closed type contains only strings, booleans, maps and slices, so
