@@ -16,6 +16,7 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/fzxbl/mcp-toolify/confirmclient"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -588,15 +589,13 @@ func TestManagedDeviceLogin(t *testing.T) {
 	t.Setenv("VOLCENGINE_LOGIN_HEADERS", "")
 	const baseURL = "https://signin.volcengine.com/authorize/oauth/device"
 	for _, tc := range []struct{ name, want string }{
-		{"approved", "start card wait poll poll finish confirm cloud"},
+		{"approved", "start url poll poll confirm cloud"},
 		{"unsafe link", "start"},
-		{"undelivered", "start card"},
-		{"declined", "start card wait cancel"},
-		{"timeout", "start card wait cancel"},
-		{"canceled", "start card wait cancel"},
-		{"provider denied", "start card wait poll cancel"},
-		{"late decline", "start card wait poll finish cancel"},
-		{"finish failed", "start card wait poll finish cancel"},
+		{"undelivered", "start url"},
+		{"declined", "start url"},
+		{"timeout", "start url"},
+		{"canceled", "start url"},
+		{"provider denied", "start url poll"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			timeout := 8 * time.Second
@@ -606,18 +605,34 @@ func TestManagedDeviceLogin(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), timeout)
 			defer cancel()
 			req := managedTestRequest(managedTestArgs, "write")
-			envelope := req.Meta[confirmclient.MetaKey].(map[string]any)["context"]
 			var mu sync.Mutex
 			var trace []string
-			var id string
+			session := testElicitor(func(ctx context.Context, p *mcp.ElicitParams) (*mcp.ElicitResult, error) {
+				mu.Lock()
+				trace = append(trace, "url")
+				mu.Unlock()
+				if p.Mode != "url" || p.ElicitationID == "" || p.URL != baseURL+"?trace_id=sample&user_code=human" || p.RequestedSchema != nil {
+					t.Error("unexpected device login payload")
+				}
+				switch tc.name {
+				case "undelivered":
+					return nil, fmt.Errorf("sensitive")
+				case "declined":
+					return &mcp.ElicitResult{Action: "decline"}, nil
+				case "canceled":
+					cancel()
+					fallthrough
+				case "timeout":
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				return &mcp.ElicitResult{Action: "accept"}, nil
+			})
 			firstPoll := true
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				mu.Lock()
 				defer mu.Unlock()
 				w.Header().Set("Content-Type", "application/json")
-				if strings.HasPrefix(r.URL.Path, "/v1/interactions") && (r.Header.Get("X-Confirm-Context") != envelope || r.Header.Get("Authorization") == "") {
-					t.Error("missing signed interaction context")
-				}
 				switch r.Method + " " + r.URL.Path {
 				case "POST " + consoleDeviceAuthorizationPath:
 					trace = append(trace, "start")
@@ -626,42 +641,6 @@ func TestManagedDeviceLogin(t *testing.T) {
 						uri += "&device_code=private"
 					}
 					fmt.Fprintf(w, `{"device_code":"private","user_code":"human","verification_uri":%q,"expires_in":120,"interval":1}`, uri)
-				case "POST /v1/interactions":
-					trace = append(trace, "card")
-					var body struct {
-						ID, Kind, Provider, URL string
-						ExpiresAt               time.Time
-					}
-					dec := json.NewDecoder(r.Body)
-					dec.DisallowUnknownFields()
-					until, _ := ctx.Deadline()
-					if dec.Decode(&body) != nil || body.ID == "" || body.Kind != "login" || body.Provider != "ve" ||
-						body.URL != baseURL+"?trace_id=sample&user_code=human" || !body.ExpiresAt.Equal(until) {
-						t.Error("unexpected device login payload")
-					}
-					if tc.name == "undelivered" {
-						http.Error(w, "sensitive", http.StatusForbidden)
-						return
-					}
-					id = body.ID
-					fmt.Fprintf(w, `{"id":%q,"state":"PENDING"}`, id)
-				case "GET /v1/interactions/" + id:
-					trace = append(trace, "wait")
-					if r.URL.Query().Get("waitSeconds") != "25" {
-						t.Error("expected a blocking wait")
-					}
-					if tc.name == "canceled" {
-						cancel()
-					}
-					if tc.name == "timeout" || tc.name == "canceled" {
-						<-r.Context().Done()
-						return
-					}
-					state := "APPROVED"
-					if tc.name == "declined" {
-						state = "DECLINED"
-					}
-					fmt.Fprintf(w, `{"id":%q,"state":%q}`, id, state)
 				case "POST " + consoleTokenPath:
 					trace = append(trace, "poll")
 					if r.FormValue("device_code") != "private" {
@@ -678,26 +657,6 @@ func TestManagedDeviceLogin(t *testing.T) {
 					}
 					data, _ := json.Marshal(STSCredentials{AccessKeyID: "signed", SecretAccessKey: "secret", SessionToken: "session"})
 					json.NewEncoder(w).Encode(ConsoleTokenResponse{AccessToken: string(data), ExpiresIn: 900, RefreshToken: "private-refresh"})
-				case "POST /v1/interactions/" + id + "/finish":
-					var body struct{ Success bool }
-					if json.NewDecoder(r.Body).Decode(&body) != nil {
-						t.Error("invalid completion")
-					}
-					state := "CANCELED"
-					if body.Success {
-						trace = append(trace, "finish")
-						state = "COMPLETED"
-						if tc.name == "late decline" {
-							state = "DECLINED"
-						}
-						if tc.name == "finish failed" {
-							http.Error(w, "sensitive", http.StatusForbidden)
-							return
-						}
-					} else {
-						trace = append(trace, "cancel")
-					}
-					fmt.Fprintf(w, `{"id":%q,"state":%q}`, id, state)
 				case "POST /", "GET /":
 					trace = append(trace, "cloud")
 					if !strings.Contains(r.Header.Get("Authorization"), "Credential=signed/") || r.Header.Get("X-Security-Token") != "session" {
@@ -722,7 +681,7 @@ func TestManagedDeviceLogin(t *testing.T) {
 			registerMCPTools(reg, rootSupport, inv, nil, nil, nil, defaultMCPRequesterMetaKey, "user_id")
 			d := inv.deviceLogin
 			handler := (mcpServerRegistrar{client: d.managed, allowed: d.allowed}).verifyCall("call_api", reg.handlers["call_api"])
-			result, err := handler(ctx, req)
+			result, err := handler(confirmclient.WithSession(ctx, session), req)
 			mu.Lock()
 			defer mu.Unlock()
 			success := tc.name == "approved"

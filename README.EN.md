@@ -24,7 +24,7 @@ Starting from v1.1.3, `ve` can install and manage Skills (the `ve skills` comman
 
 Volcengine CLI (`ve`) is a unified command-line entry point for developers, automation scripts, and AI agents using Volcengine. It provides general OpenAPI calls, credential and profile management, SSO, and Console Login. It also exposes native product commands through Proxy-CLI, with on-demand installation and managed upgrades, and provides Skill management and an MCP server for agents.
 
-Go 1.18 or later is required to build from source. Prebuilt Release and npm installations do not require Go.
+Go 1.25 or later is required to build from source. Prebuilt Release and npm installations do not require Go.
 
 ### Quick Install
 

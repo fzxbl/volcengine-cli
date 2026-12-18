@@ -11,6 +11,7 @@ import (
 	"github.com/ThinkInAIXYZ/go-mcp/protocol"
 	"github.com/ThinkInAIXYZ/go-mcp/server"
 	"github.com/fzxbl/mcp-toolify/confirmclient"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/volcengine/volcengine-cli/internal/apisearch"
 	"github.com/volcengine/volcengine-cli/internal/docs"
 	"github.com/volcengine/volcengine-cli/internal/safety"
@@ -24,18 +25,42 @@ type mcpToolRegistrar interface {
 
 type mcpServerRegistrar struct {
 	server  *server.Server
+	managed *mcp.Server
 	client  *confirmclient.Client
 	allowed map[string]struct{}
 }
 
 func (r mcpServerRegistrar) RegisterTool(tool *protocol.Tool, handler mcpToolHandler) {
-	if r.client != nil {
-		if tool.Name != "call_api" {
-			return
-		}
-		tool.RawInputSchema = mcpCallAPIInputSchema("")
+	if r.managed == nil {
+		r.server.RegisterTool(tool, r.verifyCall(tool.Name, handler))
+		return
 	}
-	r.server.RegisterTool(tool, r.verifyCall(tool.Name, handler))
+	if tool.Name != "call_api" {
+		return
+	}
+	// The official SDK owns the stateful transport and elicitation. Reuse
+	// the existing signed-argument verifier and cloud policy unchanged.
+	call := r.verifyCall(tool.Name, handler)
+	r.managed.AddTool(&mcp.Tool{
+		Name: tool.Name, Title: tool.Annotations.Title, Description: tool.Description,
+		InputSchema: mcpCallAPIInputSchema(""),
+	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		out, err := call(confirmclient.WithSession(ctx, req.Session), &protocol.CallToolRequest{
+			Name: req.Params.Name, RawArguments: req.Params.Arguments, Meta: req.Params.Meta,
+		})
+		if err != nil {
+			return nil, err
+		}
+		result := &mcp.CallToolResult{IsError: out.IsError}
+		for _, item := range out.Content {
+			text, ok := item.(*protocol.TextContent)
+			if !ok {
+				return nil, fmt.Errorf("unexpected call_api response")
+			}
+			result.Content = append(result.Content, &mcp.TextContent{Text: text.Text})
+		}
+		return result, nil
+	})
 }
 
 // Verify before evaluating the safety policy or initiating device login. Never

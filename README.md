@@ -24,7 +24,7 @@
 
 火山引擎 CLI（`ve`）是火山引擎的统一命令行入口，面向开发者、自动化脚本和 AI Agent。它提供通用 OpenAPI 调用、凭证与 profile 管理、SSO 和 Console Login，并通过 Proxy-CLI 接入各产品的原生命令，负责按需安装和托管升级；也提供 Skill 管理和 MCP 服务，便于 Agent 使用火山引擎能力。
 
-从源码编译需要 Go 1.18 或更高版本；使用 Release 预编译包或 npm 安装时不需要 Go。
+从源码编译需要 Go 1.25 或更高版本；使用 Release 预编译包或 npm 安装时不需要 Go。
 
 ### 快速安装
 

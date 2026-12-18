@@ -402,30 +402,10 @@ func (d *mcpDeviceLogin) login(parent context.Context, id, recipient string) (*d
 	next := time.Now().Add(poll.interval)
 	if d.managed != nil {
 		delegation := mcpRequestMetadataFromContext(ctx).delegation
-		login, err := delegation.BeginLogin(ctx, "ve", link)
-		if err != nil {
+		if err := delegation.ElicitURL(ctx, link); err != nil {
 			return nil, err
 		}
-		completed := false
-		defer func() {
-			if !completed {
-				cleanup, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-				defer cancel()
-				_ = login.Finish(cleanup, false)
-			}
-		}()
-		if err := login.Wait(ctx); err != nil {
-			return nil, err
-		}
-		grant, err := d.pollDeviceGrant(ctx, a.DeviceCode, poll, next)
-		if err != nil {
-			return nil, err
-		}
-		if err := login.Finish(ctx, true); err != nil {
-			return nil, err
-		}
-		completed = true
-		return grant, nil
+		return d.pollDeviceGrant(ctx, a.DeviceCode, poll, next)
 	}
 
 	token, err := newConfirmToken()

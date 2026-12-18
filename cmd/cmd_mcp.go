@@ -20,6 +20,7 @@ import (
 	"github.com/ThinkInAIXYZ/go-mcp/server"
 	"github.com/ThinkInAIXYZ/go-mcp/transport"
 	"github.com/fzxbl/mcp-toolify/confirmclient"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/spf13/cobra"
 	"github.com/volcengine/volcengine-cli/internal/apisearch"
 	"github.com/volcengine/volcengine-cli/internal/docs"
@@ -355,6 +356,7 @@ func runMCPStdio(invoker mcpAPIInvoker, dependencies mcpToolDependencies) error 
 func runMCPHTTP(ctx context.Context, listener net.Listener, baseURL string, options mcpCommandOptions, invoker mcpAPIInvoker, dependencies mcpToolDependencies) error {
 	mux := http.NewServeMux()
 	var serverTransport transport.ServerTransport
+	var managed *mcp.Server
 	endpoint := ""
 	base, err := url.Parse(baseURL)
 	if err != nil {
@@ -378,6 +380,15 @@ func runMCPHTTP(ctx context.Context, listener net.Listener, baseURL string, opti
 	case mcpTransportStreamableHTTP:
 		endpoint = "/mcp"
 		endpointRoute := joinMCPRoute(basePath, endpoint)
+		if options.confirmClient != nil {
+			// 2025-11-25 supports server-initiated URL and form elicitation.
+			managed = mcp.NewServer(&mcp.Implementation{Name: "volcengine-cli", Version: clientVersion},
+				&mcp.ServerOptions{SupportedProtocolVersions: []string{"2025-11-25"}})
+			registrar := mcpServerRegistrar{managed: managed, client: options.confirmClient, allowed: dependencies.allowed}
+			registerMCPTools(registrar, rootSupport, invoker, nil, nil, nil, dependencies.requesterMetaKey, dependencies.feishuIdentityType)
+			mux.Handle(endpointRoute, confirmclient.ManagedHTTP(managed, options.StaticToken))
+			break
+		}
 		createdTransport, handler, err := transport.NewStreamableHTTPServerTransportAndHandler(
 			transport.WithStreamableHTTPServerTransportAndHandlerOptionLogger(quietMCPLogger{}),
 			transport.WithStreamableHTTPServerTransportAndHandlerOptionStateMode(transport.Stateless),
@@ -391,9 +402,12 @@ func runMCPHTTP(ctx context.Context, listener net.Listener, baseURL string, opti
 		return fmt.Errorf("HTTP server cannot use transport %q", options.Transport)
 	}
 
-	mcpServer, err := newMCPServer(serverTransport, invoker, dependencies)
-	if err != nil {
-		return err
+	var mcpServer *server.Server
+	if serverTransport != nil {
+		mcpServer, err = newMCPServer(serverTransport, invoker, dependencies)
+		if err != nil {
+			return err
+		}
 	}
 
 	resource := joinMCPURL(baseURL, endpoint)
@@ -445,8 +459,11 @@ func runMCPHTTP(ctx context.Context, listener net.Listener, baseURL string, opti
 		IdleTimeout:       2 * time.Minute,
 		MaxHeaderBytes:    64 * 1024,
 	}
-	transportErr := make(chan error, 1)
-	go func() { transportErr <- mcpServer.Run() }()
+	var transportErr chan error
+	if mcpServer != nil {
+		transportErr = make(chan error, 1)
+		go func() { transportErr <- mcpServer.Run() }()
+	}
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- httpServer.Serve(listener) }()
 	fmt.Fprintf(os.Stderr, "Volcano Engine MCP server listening at %s\n", resource)
@@ -468,7 +485,11 @@ func runMCPHTTP(ctx context.Context, listener net.Listener, baseURL string, opti
 	defer cancel()
 	httpShutdownErr := make(chan error, 1)
 	go func() { httpShutdownErr <- httpServer.Shutdown(shutdownCtx) }()
-	if err := mcpServer.Shutdown(shutdownCtx); result == nil && err != nil {
+	if managed != nil {
+		for session := range managed.Sessions() {
+			session.Close()
+		}
+	} else if err := mcpServer.Shutdown(shutdownCtx); result == nil && err != nil {
 		result = err
 	}
 	if err := <-httpShutdownErr; result == nil && err != nil {
@@ -492,7 +513,7 @@ func newMCPSecuredMux(mux *http.ServeMux, baseURL, basePath, endpoint string, op
 		requesterHeader = ""
 	}
 	authMiddleware := oauthMiddleware
-	if strongConfirmEnabled(options) {
+	if strongConfirmEnabled(options) && options.confirmClient == nil {
 		authMiddleware = mcpStaticTokenMiddleware(options.StaticToken)
 	}
 	securedMux := http.NewServeMux()
@@ -501,7 +522,19 @@ func newMCPSecuredMux(mux *http.ServeMux, baseURL, basePath, endpoint string, op
 			continue
 		}
 		handler := http.Handler(mux)
-		handler = mcpRequestMetadataMiddleware(handler, requesterHeader)
+		if options.confirmClient != nil {
+			// ManagedHTTP authenticates every request and binds its session
+			// to the gateway. Never allow per-request cloud credentials.
+			handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if len(r.Header.Values(mcpCredentialsHeader)) != 0 {
+					http.Error(w, "credential override forbidden", http.StatusBadRequest)
+					return
+				}
+				mux.ServeHTTP(w, r)
+			})
+		} else {
+			handler = mcpRequestMetadataMiddleware(handler, requesterHeader)
+		}
 		if authMiddleware != nil {
 			handler = authMiddleware(handler)
 		}
@@ -537,6 +570,9 @@ func validateMCPOAuthOptions(options mcpCommandOptions) error {
 }
 
 func newMCPServer(serverTransport transport.ServerTransport, invoker mcpAPIInvoker, dependencies mcpToolDependencies) (*server.Server, error) {
+	if dependencies.confirmClient != nil {
+		return nil, errors.New("managed confirmation requires streamable-http")
+	}
 	mcpServer, err := server.NewServer(
 		serverTransport,
 		server.WithServerInfo(protocol.Implementation{Name: "volcengine-cli", Version: clientVersion}),
@@ -546,7 +582,7 @@ func newMCPServer(serverTransport transport.ServerTransport, invoker mcpAPIInvok
 	if err != nil {
 		return nil, err
 	}
-	registerMCPTools(mcpServerRegistrar{server: mcpServer, client: dependencies.confirmClient, allowed: dependencies.allowed}, rootSupport, invoker, docs.New(docsUserAgent(os.LookupEnv)), dependencies.search, dependencies.scriptRunner, dependencies.requesterMetaKey, dependencies.feishuIdentityType)
+	registerMCPTools(mcpServerRegistrar{server: mcpServer}, rootSupport, invoker, docs.New(docsUserAgent(os.LookupEnv)), dependencies.search, dependencies.scriptRunner, dependencies.requesterMetaKey, dependencies.feishuIdentityType)
 	return mcpServer, nil
 }
 

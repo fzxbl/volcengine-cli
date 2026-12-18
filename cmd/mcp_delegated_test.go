@@ -15,10 +15,9 @@ import (
 	"testing"
 	"time"
 
-	mcpclient "github.com/ThinkInAIXYZ/go-mcp/client"
 	"github.com/ThinkInAIXYZ/go-mcp/protocol"
-	"github.com/ThinkInAIXYZ/go-mcp/transport"
 	"github.com/fzxbl/mcp-toolify/confirmclient"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/volcengine/volcengine-cli/internal/safety"
 )
 
@@ -64,6 +63,12 @@ func managedTestRequestForUser(args, effect, tenant, userID, openID string) *pro
 	}}
 }
 
+type testElicitor func(context.Context, *mcp.ElicitParams) (*mcp.ElicitResult, error)
+
+func (f testElicitor) Elicit(ctx context.Context, p *mcp.ElicitParams) (*mcp.ElicitResult, error) {
+	return f(ctx, p)
+}
+
 func TestManagedConfirmBeforeCloud(t *testing.T) {
 	_, cleanup := withTestConfigDir(t)
 	defer cleanup()
@@ -78,18 +83,18 @@ func TestManagedConfirmBeforeCloud(t *testing.T) {
 	t.Setenv(safety.EnvPolicyEnabled, "true")
 	t.Setenv(safety.EnvSkipConfirm, "true")
 	for _, tc := range []struct{ name, effect, rule, want string }{
-		{"write", "write", "allow", "create wait claim cloud"},
-		{"ambiguous cloud result", "write", "allow", "create wait claim cloud"},
+		{"write", "write", "allow", "form claim cloud"},
+		{"ambiguous cloud result", "write", "allow", "form claim cloud"},
 		{"read", "read", "allow", "cloud"},
-		{"read requiring approval", "read", "confirm", "create wait claim cloud"},
-		{"sensitive read", "read", "allow", "create wait"},
+		{"read requiring approval", "read", "confirm", "form claim cloud"},
+		{"sensitive read", "read", "allow", "form"},
 		{"deny", "write", "deny", ""},
 		{"credentials removed", "write", "allow", ""},
 		{"redacted field", "write", "allow", ""},
 		{"redacted query", "write", "allow", ""},
-		{"decline", "write", "allow", "create wait"},
-		{"ambiguous claim", "write", "allow", "create wait claim"},
-		{"timeout", "write", "allow", "create wait cancel"},
+		{"decline", "write", "allow", "form"},
+		{"ambiguous claim", "write", "allow", "form claim"},
+		{"timeout", "write", "allow", "form"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv(safety.EnvPolicyRules, "*:*="+tc.rule)
@@ -108,43 +113,37 @@ func TestManagedConfirmBeforeCloud(t *testing.T) {
 				args = strings.Replace(args, "DescribeInstances", "DescribeInstanceVncUrl", 1)
 			}
 			digest := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(args)))
+			session := testElicitor(func(ctx context.Context, p *mcp.ElicitParams) (*mcp.ElicitResult, error) {
+				record("form")
+				if p.Mode != "form" || p.RequestedSchema == nil || p.URL != "" {
+					t.Error("expected a form elicitation")
+				}
+				switch tc.name {
+				case "decline", "sensitive read":
+					return &mcp.ElicitResult{Action: "decline"}, nil
+				case "timeout":
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				return &mcp.ElicitResult{Action: "accept", Content: map[string]any{"approve": true}}, nil
+			})
 			infra := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Header.Get("X-Confirm-Context") == "" || r.Header.Get("Authorization") == "" {
 					t.Error("missing confirmation credentials")
 				}
-				state := "CONFIRMED"
-				switch r.Method + " " + r.URL.Path {
-				case "POST /v1/confirmations":
-					record("create")
-					var req struct{ Fields map[string]string }
-					if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Fields["arguments"] != args {
-						t.Error("card did not receive signed arguments")
-					}
-					state = "PENDING"
-				case "GET /v1/confirmations/cid":
-					record("wait")
-					if tc.name == "decline" || tc.name == "sensitive read" {
-						state = "REJECTED"
-					}
-					if tc.name == "timeout" {
-						<-r.Context().Done()
-						return
-					}
-				case "POST /v1/confirmations/cid/claim":
-					record("claim")
-					if tc.name == "ambiguous claim" {
-						w.WriteHeader(503)
-						return
-					}
-				case "POST /v1/confirmations/cid/cancel":
-					record("cancel")
-					state = "CANCELLED"
-				default:
-					t.Errorf("unexpected infra route %s", r.URL.Path)
-					w.WriteHeader(404)
+				var binding struct{ OperationID, Digest string }
+				if r.Method != http.MethodPost || r.URL.Path != "/v1/confirmations/op/claim" ||
+					json.NewDecoder(r.Body).Decode(&binding) != nil || binding.OperationID != "op" || binding.Digest != digest {
+					t.Errorf("unexpected claim %s %s %+v", r.Method, r.URL.Path, binding)
+					w.WriteHeader(400)
 					return
 				}
-				json.NewEncoder(w).Encode(map[string]any{"confirmationId": "cid", "operationId": "op", "effect": "EXECUTE", "digest": digest, "state": state, "expiresAt": expiry})
+				record("claim")
+				if tc.name == "ambiguous claim" {
+					w.WriteHeader(503)
+					return
+				}
+				json.NewEncoder(w).Encode(map[string]any{"confirmationId": "cid", "operationId": "op", "effect": "EXECUTE", "digest": digest, "state": "CONFIRMED", "expiresAt": expiry})
 			}))
 			defer infra.Close()
 			cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -199,7 +198,7 @@ func TestManagedConfirmBeforeCloud(t *testing.T) {
 			handler := (mcpServerRegistrar{client: o.confirmClient, allowed: requesterAllowlist(o.ConfirmAllowRequesters)}).verifyCall("call_api", rec.handlers["call_api"])
 			req := managedTestRequest(args, tc.effect)
 			req.Arguments = map[string]any{"api": "DeleteInstance", "yes": true} // Ignore any alternative parsed input.
-			result, err := handler(context.Background(), req)
+			result, err := handler(confirmclient.WithSession(t.Context(), session), req)
 			mu.Lock()
 			defer mu.Unlock()
 			executed := strings.HasSuffix(tc.want, "cloud")
@@ -208,7 +207,7 @@ func TestManagedConfirmBeforeCloud(t *testing.T) {
 				raw, _ := json.Marshal(result)
 				t.Fatalf("calls %v, want %q, result %s, err %v", trace, tc.want, raw, err)
 			}
-			if strings.Contains(tc.want, "create") && (len(audit.events) != 1 || audit.events[0].Requester != "alice" || audit.events[0].EnforcedBy != "delegation" || (audit.events[0].Decision == "approved") != executed) {
+			if strings.Contains(tc.want, "form") && (len(audit.events) != 1 || audit.events[0].Requester != "alice" || audit.events[0].EnforcedBy != "delegation" || (audit.events[0].Decision == "approved") != executed) {
 				t.Fatalf("audit %+v", audit.events)
 			}
 		})
@@ -345,21 +344,52 @@ func TestManagedStreamableHTTP(t *testing.T) {
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected bearer challenge, got %d", resp.StatusCode)
 	}
-	tr, err := transport.NewStreamableHTTPClientTransport(url+"/mcp", transport.WithStreamableHTTPClientOptionHeader(map[string]string{"Authorization": "Bearer " + o.StaticToken, defaultMCPRequesterHeader: "spoof"}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	c, err := mcpclient.NewClient(tr, mcpclient.WithInitTimeout(5*time.Second))
+	headers := map[string]string{"Authorization": "Bearer " + o.StaticToken, defaultMCPRequesterHeader: "spoof"}
+	client := mcp.NewClient(&mcp.Implementation{Name: "runtime", Version: "1"}, nil)
+	c, err := client.Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint: url + "/mcp", HTTPClient: &http.Client{Transport: mcpHeaderRoundTripper{headers: headers}},
+		DisableStandaloneSSE: true,
+	}, &mcp.ClientSessionOptions{ProtocolVersion: "2025-11-25"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	list, err := c.ListTools(ctx)
+	if c.ID() == "" {
+		t.Fatal("managed calls require a stateful MCP session")
+	}
+	for _, tc := range []struct {
+		token, credentials string
+		status             int
+	}{
+		{"wrong", "", http.StatusUnauthorized},
+		{o.StaticToken, testMCPCredentialHeader(), http.StatusBadRequest},
+	} {
+		r, err := http.NewRequestWithContext(ctx, http.MethodDelete, url+"/mcp", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Header.Set("Mcp-Session-Id", c.ID())
+		r.Header.Set("MCP-Protocol-Version", "2025-11-25")
+		r.Header.Set("Authorization", "Bearer "+tc.token)
+		if tc.credentials != "" {
+			r.Header.Set(mcpCredentialsHeader, tc.credentials)
+		}
+		resp, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != tc.status {
+			t.Fatalf("invalid session request returned %d, want %d", resp.StatusCode, tc.status)
+		}
+	}
+	list, err := c.ListTools(ctx, nil)
 	if err != nil || len(list.Tools) != 1 || list.Tools[0].Name != "call_api" {
 		t.Fatalf("tools %v, err %v", list, err)
 	}
 	req := managedTestRequest(managedTestArgs, "read")
-	result, err := c.CallTool(ctx, req)
+	params := &mcp.CallToolParams{Name: req.Name, Arguments: req.RawArguments, Meta: req.Meta}
+	result, err := c.CallTool(ctx, params)
 	if err != nil || result.IsError {
 		t.Fatalf("signed call failed, result %v, err %v", result, err)
 	}
@@ -367,8 +397,8 @@ func TestManagedStreamableHTTP(t *testing.T) {
 	if got.metadata.Requester != "alice" || got.metadata.Recipient != "alice" || got.metadata.delegation == nil {
 		t.Fatal("unsigned actor information used")
 	}
-	req.Meta = nil
-	result, err = c.CallTool(ctx, req)
+	params.Meta = nil
+	result, err = c.CallTool(ctx, params)
 	if err != nil || !result.IsError || len(calls) != 0 {
 		t.Fatalf("unsigned call was accepted: %v, err %v", result, err)
 	}
