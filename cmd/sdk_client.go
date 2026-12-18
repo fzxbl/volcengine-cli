@@ -500,7 +500,8 @@ func (s *SdkClient) CallSdkWithContext(ctx context.Context, info SdkClientInfo, 
 	req := c.NewRequest(op, input, output)
 	if ctx != nil {
 		req.SetContext(ctx)
-		if d := mcpRequestMetadataFromContext(ctx).delegation; d != nil && d.IsWrite() {
+		meta := mcpRequestMetadataFromContext(ctx)
+		if meta.delegation != nil && (meta.delegation.IsWrite() || meta.approvalClaimed) {
 			// A lost response does not prove the operation failed. Never
 			// repeat a managed write using an already claimed approval.
 			req.Retryer = client.DefaultRetryer{NumMaxRetries: 0}

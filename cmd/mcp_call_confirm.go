@@ -15,8 +15,10 @@ var managedReadPolicy = func() *safety.Policy {
 
 func mcpSafetyAction(policy *safety.Policy, info safety.CommandInfo, metadata mcpRequestMetadata) safety.Action {
 	action := policy.Check(info).Action
-	// A broader local allow must not bypass a managed write or sensitive read.
-	if d := metadata.delegation; d != nil && action != safety.ActionDeny &&
+	// Local deny and confirm always win. Only legacy write scopes force a
+	// prompt for ordinary reads. Managed calls use the CLI's confirm-writes
+	// preset as a minimum even if the host policy is disabled.
+	if d := metadata.delegation; d != nil && action == safety.ActionAllow &&
 		(d.IsWrite() || managedReadPolicy.Check(info).Action != safety.ActionAllow) {
 		return safety.ActionConfirm
 	}

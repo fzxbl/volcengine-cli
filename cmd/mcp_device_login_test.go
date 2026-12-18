@@ -471,9 +471,9 @@ func TestMCPDeviceLoginRefresh(t *testing.T) {
 	}
 }
 
-func managedDeviceReplica(t *testing.T, mr *miniredis.Miniredis, endpoint string) *volcengineMCPInvoker {
+func managedDeviceReplica(t *testing.T, mr *miniredis.Miniredis, endpoint, effect string) *volcengineMCPInvoker {
 	t.Helper()
-	o := managedTestOptions(t, endpoint, "write")
+	o := managedTestOptions(t, endpoint, effect)
 	o.UserDeviceLogin, o.FeishuIdentityType, o.RedisAddr = true, "user_id", mr.Addr()
 	// Even stale standalone settings must never activate local delivery.
 	o.FeishuAppID, o.FeishuAppSecret, o.FeishuCardEncryptKey = "old", "old", "old"
@@ -533,7 +533,7 @@ func TestMCPDeviceLoginDuringManagedApproval(t *testing.T) {
 	defer server.Close()
 	t.Setenv("VOLCENGINE_ENDPOINT", server.URL)
 	mr := miniredis.RunT(t)
-	inv := managedDeviceReplica(t, mr, server.URL)
+	inv := managedDeviceReplica(t, mr, server.URL, "write")
 	d := inv.deviceLogin
 	key := fmt.Sprintf("%s%x", d.prefix, sha256.Sum256([]byte(`["ve","ops","cloud","tenant","alice"]`)))
 	requestContext := func(tenant, userID, openID string) context.Context {
@@ -596,6 +596,14 @@ func TestManagedDeviceLogin(t *testing.T) {
 		{"personal declined", "start url poll form"},
 		{"personal denied by policy", ""},
 		{"claim denied", "start url poll form claim"},
+		{"managed read", "start url poll cloud"},
+		{"managed count", "start url poll cloud cloud"},
+		{"managed sensitive read", "start url poll form claim cloud"},
+		{"managed write", "start url poll form claim cloud"},
+		{"managed ambiguous write", "start url poll form claim cloud"},
+		{"managed local confirm", "start url poll form claim cloud"},
+		{"managed claim denied", "start url poll form claim"},
+		{"managed local deny", ""},
 		{"unsafe link", "start"},
 		{"undelivered", "start url"},
 		{"declined", "start url"},
@@ -611,16 +619,29 @@ func TestManagedDeviceLogin(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), timeout)
 			defer cancel()
 			args := managedTestArgs
+			effect := "write"
+			if strings.HasPrefix(tc.name, "managed ") {
+				effect = "managed"
+				t.Setenv(safety.EnvPolicyEnabled, "true")
+				t.Setenv(safety.EnvPolicyRules, "*:*=allow")
+				t.Setenv(safety.EnvSkipConfirm, "true")
+			}
 			switch tc.name {
 			case "personal":
 				args = `{"api":"DescribeImages","region":"cn-shanghai","service":"ecs"}`
-			case "personal count":
+			case "personal count", "managed count":
 				args = `{"api":"DescribeInstances","countAllPages":true,"parameters":{"MaxResults":1,"ProjectName":"payments"},"region":"cn-shanghai","service":"ecs"}`
-			case "personal denied by policy":
+			case "managed sensitive read":
+				args = `{"api":"DescribeInstanceVncUrl","region":"cn-beijing","service":"ecs"}`
+			case "managed write", "managed ambiguous write", "managed claim denied":
+				args = `{"api":"DeleteInstance","region":"cn-beijing","service":"ecs"}`
+			case "managed local confirm":
+				t.Setenv(safety.EnvPolicyRules, "*:*=confirm")
+			case "personal denied by policy", "managed local deny":
 				t.Setenv(safety.EnvPolicyEnabled, "true")
 				t.Setenv(safety.EnvPolicyRules, "*:*=deny")
 			}
-			req := managedTestRequest(args, "write")
+			req := managedTestRequest(args, effect)
 			var mu sync.Mutex
 			var trace []string
 			session := testElicitor(func(ctx context.Context, p *mcp.ElicitParams) (*mcp.ElicitResult, error) {
@@ -683,7 +704,7 @@ func TestManagedDeviceLogin(t *testing.T) {
 					json.NewEncoder(w).Encode(ConsoleTokenResponse{AccessToken: string(data), ExpiresIn: 900, RefreshToken: "private-refresh"})
 				case "POST /v1/confirmations/op/claim":
 					trace = append(trace, "claim")
-					if tc.name == "claim denied" {
+					if tc.name == "claim denied" || tc.name == "managed claim denied" {
 						w.WriteHeader(http.StatusForbidden)
 						return
 					}
@@ -694,6 +715,11 @@ func TestManagedDeviceLogin(t *testing.T) {
 					if !strings.Contains(r.Header.Get("Authorization"), "Credential=signed/") || r.Header.Get("X-Security-Token") != "session" {
 						t.Error("cloud call did not use the authenticated session")
 					}
+					if tc.name == "managed ambiguous write" {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						fmt.Fprint(w, `{"ResponseMetadata":{"Error":{"Code":"ServiceUnavailable","Message":"try later"}}}`)
+						return
+					}
 					if tc.name == "personal" {
 						if r.FormValue("Action") != "DescribeImages" || !strings.Contains(r.Header.Get("Authorization"), "/cn-shanghai/ecs/") {
 							t.Error("personal call ignored the signed target")
@@ -701,7 +727,7 @@ func TestManagedDeviceLogin(t *testing.T) {
 						fmt.Fprint(w, `{"ResponseMetadata":{"RequestId":"req"},"Result":{"Images":[]}}`)
 						return
 					}
-					if tc.name == "personal count" {
+					if tc.name == "personal count" || tc.name == "managed count" {
 						if r.FormValue("Action") != "DescribeInstances" || r.FormValue("ProjectName") != "payments" || r.FormValue("MaxResults") != "1" {
 							t.Error("personal scan changed the signed query")
 						}
@@ -725,11 +751,13 @@ func TestManagedDeviceLogin(t *testing.T) {
 			defer server.Close()
 			t.Setenv("VOLCENGINE_ENDPOINT", server.URL)
 			mr := miniredis.RunT(t)
-			inv := managedDeviceReplica(t, mr, server.URL)
+			inv := managedDeviceReplica(t, mr, server.URL, effect)
 			personal := strings.HasPrefix(tc.name, "personal") || tc.name == "claim denied"
+			audit := &fakeConfirmAuditor{}
+			inv.confirmer.(*feishuConfirmer).auditor = audit
 			if personal {
 				inv.deviceLogin.managed.Scopes[0].Bindings = map[string]string{}
-			} else {
+			} else if effect != "managed" {
 				inv.confirmer = deviceApproval(func() {
 					mu.Lock()
 					defer mu.Unlock()
@@ -743,9 +771,12 @@ func TestManagedDeviceLogin(t *testing.T) {
 			result, err := handler(confirmclient.WithSession(ctx, session), req)
 			mu.Lock()
 			defer mu.Unlock()
-			success := strings.HasSuffix(tc.want, "cloud")
+			success := strings.HasSuffix(tc.want, "cloud") && tc.name != "managed ambiguous write"
 			if err != nil || result.IsError == success || strings.Join(trace, " ") != tc.want {
 				t.Fatalf("trace=%v, want %q, err=%v", trace, tc.want, err)
+			}
+			if effect == "managed" && strings.Contains(tc.want, "form") && (len(audit.events) != 1 || audit.events[0].Purpose != "核对资源" || audit.events[0].Requester != "alice") {
+				t.Fatalf("expected verified user and purpose in confirmation audit: %+v", audit.events)
 			}
 			out, _ := json.Marshal(result)
 			for _, value := range []string{"https://", "human", "private", "sensitive"} {
@@ -754,7 +785,7 @@ func TestManagedDeviceLogin(t *testing.T) {
 				}
 			}
 			keys := mr.Keys()
-			if success || tc.name == "claim denied" || tc.name == "personal declined" {
+			if success || strings.Contains(tc.want, "form") {
 				if len(keys) != 1 || mr.TTL(keys[0]) < deviceSessionLifetime-10*time.Second || mr.TTL(keys[0]) > deviceSessionLifetime {
 					t.Fatal("expected exactly one 12-hour grant")
 				}

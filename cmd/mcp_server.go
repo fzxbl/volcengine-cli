@@ -37,7 +37,7 @@ func (r mcpServerRegistrar) RegisterTool(tool *protocol.Tool, handler mcpToolHan
 		return
 	}
 	if r.client == nil || !slices.ContainsFunc(r.client.Scopes, func(scope confirmclient.Scope) bool {
-		return scope.Tool == tool.Name
+		return scope.Tool == tool.Name || (scope.Effect == "managed" && scope.Tool == "*")
 	}) {
 		return
 	}
@@ -105,7 +105,7 @@ func (r mcpServerRegistrar) verifyCall(tool string, next mcpToolHandler) mcpTool
 		if err := dec.Decode(&input.Arguments); err != nil {
 			return mcpErrorResult(fmt.Errorf("invalid signed arguments")), nil
 		}
-		meta := mcpRequestMetadata{delegation: d, Requester: d.IdentityID(), Recipient: d.UserID()}
+		meta := mcpRequestMetadata{delegation: d, Requester: d.IdentityID(), Recipient: d.UserID(), Purpose: mcpPurposeFromMeta(request.Meta)}
 		if tool == "call_api" {
 			if err := validateManagedAPIArguments(d, input.Arguments); err != nil {
 				return mcpErrorResult(err), nil
@@ -119,8 +119,8 @@ func (r mcpServerRegistrar) verifyCall(tool string, next mcpToolHandler) mcpTool
 }
 
 func validateManagedAPIArguments(d *confirmclient.Delegation, args map[string]any) error {
-	if d.Binding("service") == "" && (!d.IsWrite() || d.LocalUserID() == "") {
-		return fmt.Errorf("dynamic calls require a personal write delegation")
+	if d.Binding("service") == "" && ((!d.IsWrite() && !d.IsManaged()) || d.LocalUserID() == "") {
+		return fmt.Errorf("dynamic calls require a personal write or managed delegation")
 	}
 	service, _ := args["service"].(string)
 	api, _ := args["api"].(string)
@@ -141,8 +141,8 @@ func validateManagedAPIArguments(d *confirmclient.Delegation, args map[string]an
 				return fmt.Errorf("countAllPages must be boolean")
 			}
 			params, _ := args["parameters"].(map[string]any)
-			if count && (!d.IsWrite() || !instances || !validCountParams(params)) {
-				return fmt.Errorf("countAllPages requires confirmed DescribeInstances with supported filters and no cursor")
+			if count && ((!d.IsWrite() && !d.IsManaged()) || !instances || !validCountParams(params)) {
+				return fmt.Errorf("countAllPages requires authorized ECS DescribeInstances with supported filters and no cursor")
 			}
 		case "parameters":
 			params, ok := value.(map[string]any)
@@ -206,7 +206,7 @@ func mcpCallAPIInputSchema(approvalDescription string) json.RawMessage {
 	}
 	if approvalDescription == "" {
 		delete(schema.Properties, "yes")
-		schema.Properties["countAllPages"] = property{Type: "boolean", Description: "For a confirmed ECS DescribeInstances count, scan all matching pages. Returns only TotalCount and Pages."}
+		schema.Properties["countAllPages"] = property{Type: "boolean", Description: "Count all matching pages of ecs.DescribeInstances. Optional filters: ProjectName, Status, MaxResults. Returns only TotalCount and Pages."}
 		schema.Required = append(schema.Required, "region")
 	}
 	// This closed type contains only strings, booleans, maps and slices, so

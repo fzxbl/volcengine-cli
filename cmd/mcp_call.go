@@ -99,7 +99,7 @@ func (i *volcengineMCPInvoker) CallAPI(ctx context.Context, serviceName, action,
 			return nil, err
 		}
 	} else if metadata.delegation != nil {
-		if metadata.delegation.Binding("service") == "" {
+		if metadata.delegation.IsManaged() || metadata.delegation.Binding("service") == "" {
 			return nil, fmt.Errorf("dynamic calls require personal device login")
 		}
 		// Pin the explicit account before consuming this operation's approval.
@@ -110,6 +110,10 @@ func (i *volcengineMCPInvoker) CallAPI(ctx context.Context, serviceName, action,
 	}
 	if err := i.enforceMCPSafety(ctx, policy, serviceName, action, callRegion, parameters, yes); err != nil {
 		return nil, err
+	}
+	if requiresApproval && metadata.delegation != nil {
+		metadata.approvalClaimed = true
+		ctx = context.WithValue(ctx, mcpRequestMetadataContextKey{}, metadata)
 	}
 	var client *mcpResolvedClient
 	if i.deviceLogin != nil {
@@ -134,11 +138,12 @@ func (i *volcengineMCPInvoker) CallAPI(ctx context.Context, serviceName, action,
 	}
 
 	if metadata.countAllPages {
-		if metadata.delegation == nil || !metadata.delegation.IsWrite() || i.confirmer == nil || serviceName != "ecs" || action != "DescribeInstances" {
+		d := metadata.delegation
+		if d == nil || (!d.IsWrite() && !d.IsManaged()) || i.confirmer == nil || serviceName != "ecs" || action != "DescribeInstances" {
 			return nil, fmt.Errorf("invalid aggregate operation")
 		}
 		// The signed operation covers the entire count. Each continuation
-		// uses the same login and approved filters, never a model-provided cursor.
+		// uses the same login and signed filters, never a model-provided cursor.
 		return countInstances(ctx, parameters, func(page map[string]any) (*map[string]any, error) {
 			if i.deviceLogin != nil && page["NextToken"] != nil {
 				if grant.LoginID == "" {

@@ -35,7 +35,11 @@ func managedTestOptions(t *testing.T, origin, effect string) mcpCommandOptions {
 		ConfirmTimeout: 2 * time.Second, ConfirmAllowRequesters: []string{"alice"},
 	}
 	t.Setenv("VE_TEST_SECRET", managedTestSecret)
-	t.Setenv("MCP_CONFIRM_CONFIG", fmt.Sprintf(`{"issuer":"ve","agent_id":"ops","url":%q,"secret_env":"VE_TEST_SECRET","service":"cloud","scopes":[{"skill_id":"vm","tool":"call_api","resource":"prod","effect":%q,"bindings":{"service":"ecs","api":"DescribeInstances","region":"cn-beijing"}}]}`, origin, effect))
+	scope := fmt.Sprintf(`{"skill_id":"vm","tool":"call_api","resource":"prod","effect":%q,"bindings":{"service":"ecs","api":"DescribeInstances","region":"cn-beijing"}}`, effect)
+	if effect == "managed" {
+		scope = `{"skill_id":"*","tool":"*","resource":"*","effect":"managed","bindings":{}}`
+	}
+	t.Setenv("MCP_CONFIRM_CONFIG", fmt.Sprintf(`{"issuer":"ve","agent_id":"ops","url":%q,"secret_env":"VE_TEST_SECRET","service":"cloud","scopes":[%s]}`, origin, scope))
 	var err error
 	o.confirmClient, err = confirmclient.FromEnv(o.StaticToken)
 	if err != nil {
@@ -59,14 +63,17 @@ func managedTestRequestForTool(tool, args, effect, tenant, userID, openID string
 	}
 	digest := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(args)))
 	token := fmt.Sprintf(`{"iss":"ve","aud":"confirm","agentId":"ops","entryAgentId":"entry","rootTaskId":"root","operationId":"op","identityId":%q,"tenantKey":%q,"senderTenantKey":%q,"openId":%q,"userId":%q,"tool":%q,"service":"cloud","resource":"prod","skillId":"vm","effect":%q,"taskId":"task","argsDigest":%q,"exp":%d}`, id, tenant, tenant, openID, userID, tool, effect, digest, time.Now().Add(time.Minute).Unix())
+	meta := map[string]any{"feishu_user_id": "spoof", "volcengine.com/requester": "spoof"}
+	if effect == "managed" {
+		meta["purpose"] = "核对资源"
+		token = strings.TrimSuffix(token, "}") + `,"purpose":"核对资源"}`
+	}
 	payload := base64.RawURLEncoding.EncodeToString([]byte(token))
 	mac := hmac.New(sha256.New, []byte(managedTestSecret))
 	mac.Write([]byte(payload))
 	envelope := payload + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
-	return &protocol.CallToolRequest{Name: tool, RawArguments: []byte(args), Meta: map[string]any{
-		confirmclient.MetaKey: map[string]any{"context": envelope},
-		"feishu_user_id":      "spoof", "volcengine.com/requester": "spoof",
-	}}
+	meta[confirmclient.MetaKey] = map[string]any{"context": envelope}
+	return &protocol.CallToolRequest{Name: tool, RawArguments: []byte(args), Meta: meta}
 }
 
 type testElicitor func(context.Context, *mcp.ElicitParams) (*mcp.ElicitResult, error)
@@ -471,6 +478,10 @@ func TestManagedStreamableHTTP(t *testing.T) {
 func TestManagedPersonalScopes(t *testing.T) {
 	t.Setenv("VOLCENGINE_ACCESS_KEY", "ambient")
 	t.Setenv("VOLCENGINE_SECRET_KEY", "ambient-secret")
+	policy := managedTestOptions(t, "http://127.0.0.1", "managed")
+	if err := validateStrongConfirmOptions(policy); err == nil {
+		t.Fatal("local policy must not fall back to static credentials")
+	}
 	o := managedTestOptions(t, "http://127.0.0.1", "write")
 	o.FeishuIdentityType, o.RedisAddr = "user_id", "localhost:6379"
 	for _, tc := range []struct {
@@ -483,6 +494,8 @@ func TestManagedPersonalScopes(t *testing.T) {
 		{"call_api", "read", map[string]string{}, true, false},
 		{"call_api", "write", map[string]string{"service": "ecs"}, true, false},
 		{"call_api", "write", map[string]string{}, true, true},
+		{"call_api", "managed", map[string]string{}, true, false},
+		{"call_api", "managed", map[string]string{"service": "ecs", "api": "DescribeInstances", "region": "cn-beijing"}, true, false},
 		{"list_services", "read", nil, true, true},
 		{"list_services", "write", nil, true, false},
 		{"run_script", "read", nil, true, false},
@@ -497,7 +510,13 @@ func TestManagedPersonalScopes(t *testing.T) {
 }
 
 func TestManagedPersonalCallRejectsInvalidTargets(t *testing.T) {
-	o := managedTestOptions(t, "http://127.0.0.1", "write")
+	for _, effect := range []string{"write", "managed"} {
+		t.Run(effect, func(t *testing.T) { checkInvalidManagedTargets(t, effect) })
+	}
+}
+
+func checkInvalidManagedTargets(t *testing.T, effect string) {
+	o := managedTestOptions(t, "http://127.0.0.1", effect)
 	o.confirmClient.Scopes[0].Bindings = map[string]string{}
 	reg := mcpServerRegistrar{client: o.confirmClient, allowed: requesterAllowlist([]string{"alice", "ou_alice"})}
 	never := reg.verifyCall("call_api", func(context.Context, *protocol.CallToolRequest) (*protocol.CallToolResult, error) {
@@ -510,8 +529,11 @@ func TestManagedPersonalCallRejectsInvalidTargets(t *testing.T) {
 			t.Fatalf("accepted %s", req.RawArguments)
 		}
 	}
-	check(managedTestRequestForUser(managedTestArgs, "write", "tenant", "", "ou_alice"))
+	check(managedTestRequestForUser(managedTestArgs, effect, "tenant", "", "ou_alice"))
 	check(managedTestRequest(managedTestArgs, "read"))
+	altered := managedTestRequest(managedTestArgs, effect)
+	altered.Meta["purpose"] = "different purpose"
+	check(altered)
 	for _, args := range []string{
 		`{}`,
 		`{"api":"DescribeInstances","service":"ecs"}`,
@@ -528,14 +550,20 @@ func TestManagedPersonalCallRejectsInvalidTargets(t *testing.T) {
 		`{"api":"DescribeInstances","parameters":{"Filters":[{"SecretKey":"private"}]},"region":"cn-beijing","service":"ecs"}`,
 		`{"api":"DescribeInstances","parameters":{"Link":"https://example.com/?SessionToken=private"},"region":"cn-beijing","service":"ecs"}`,
 	} {
-		check(managedTestRequest(args, "write"))
+		check(managedTestRequest(args, effect))
 	}
-	req := managedTestRequest(managedTestArgs, "write")
+	req := managedTestRequest(managedTestArgs, effect)
 	req.RawArguments = []byte(strings.Replace(managedTestArgs, "cn-beijing", "cn-shanghai", 1))
 	check(req)
 }
 
 func TestManagedDiscoveryTools(t *testing.T) {
+	for _, effect := range []string{"write", "managed"} {
+		t.Run(effect, func(t *testing.T) { checkManagedDiscoveryTools(t, effect) })
+	}
+}
+
+func checkManagedDiscoveryTools(t *testing.T, effect string) {
 	args := map[string]string{
 		"list_services":      `{}`,
 		"search_api":         `{"limit":3,"query":"ecs"}`,
@@ -544,13 +572,17 @@ func TestManagedDiscoveryTools(t *testing.T) {
 		"search_docs":        `{"limit":2,"query":"ecs"}`,
 		"fetch_docs":         `{"start_index":3,"url":"https://www.volcengine.com/docs/1/2"}`,
 	}
-	o := managedTestOptions(t, "http://127.0.0.1", "write")
+	o := managedTestOptions(t, "http://127.0.0.1", effect)
 	o.UserDeviceLogin, o.FeishuIdentityType, o.RedisAddr = true, "user_id", "localhost:6379"
-	o.confirmClient.Scopes[0].Bindings = map[string]string{}
-	for tool := range args {
-		scope := o.confirmClient.Scopes[0]
-		scope.Tool, scope.Effect = tool, "read"
-		o.confirmClient.Scopes = append(o.confirmClient.Scopes, scope)
+	discoveryEffect := "managed"
+	if effect == "write" {
+		discoveryEffect = "read"
+		o.confirmClient.Scopes[0].Bindings = map[string]string{}
+		for tool := range args {
+			scope := o.confirmClient.Scopes[0]
+			scope.Tool, scope.Effect = tool, discoveryEffect
+			o.confirmClient.Scopes = append(o.confirmClient.Scopes, scope)
+		}
 	}
 	if err := validateStrongConfirmOptions(o); err != nil {
 		t.Fatal(err)
@@ -578,6 +610,10 @@ func TestManagedDiscoveryTools(t *testing.T) {
 	}
 	for _, tool := range list.Tools {
 		if tool.Name == "call_api" {
+			schema, _ := json.Marshal(tool.InputSchema)
+			if !strings.Contains(string(schema), `"countAllPages"`) || strings.Contains(string(schema), `"yes"`) {
+				t.Fatalf("unexpected managed call schema %s", schema)
+			}
 			continue
 		}
 		if _, ok := args[tool.Name]; !ok || tool.Annotations == nil || !tool.Annotations.ReadOnlyHint {
@@ -585,7 +621,7 @@ func TestManagedDiscoveryTools(t *testing.T) {
 		}
 	}
 	for tool, raw := range args {
-		req := managedTestRequestForTool(tool, raw, "read", "tenant", "alice", "ou_alice")
+		req := managedTestRequestForTool(tool, raw, discoveryEffect, "tenant", "alice", "ou_alice")
 		params := &mcp.CallToolParams{Name: tool, Arguments: req.RawArguments, Meta: req.Meta}
 		if result, err := c.CallTool(ctx, params); err != nil || result.IsError {
 			t.Fatalf("signed %s: %v, err %v", tool, result, err)

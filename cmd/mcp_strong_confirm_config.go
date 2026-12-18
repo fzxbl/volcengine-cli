@@ -78,6 +78,15 @@ func validateStrongConfirmOptions(o mcpCommandOptions) error {
 			return fmt.Errorf("managed confirmation requires streamable-http, a static token (>=32 bytes), an allowlist and a positive timeout")
 		}
 		for _, scope := range o.confirmClient.Scopes {
+			// The shared verifier admits only a single wildcard managed scope.
+			// This service also requires personal credentials for every cloud API.
+			if scope.Effect == "managed" {
+				if !o.UserDeviceLogin || scope.Bindings == nil || len(scope.Bindings) != 0 ||
+					scope.Tool != "*" || scope.SkillID != "*" || scope.Resource != "*" || len(o.confirmClient.Scopes) != 1 {
+					return fmt.Errorf("managed policy requires a single wildcard scope, empty bindings and personal device login")
+				}
+				continue
+			}
 			if managedDiscoveryTool(scope.Tool) && scope.Effect == "read" && len(scope.Bindings) == 0 {
 				continue
 			}
