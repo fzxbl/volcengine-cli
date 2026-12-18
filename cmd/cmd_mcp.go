@@ -213,7 +213,7 @@ func newMCPCommand() *cobra.Command {
 	command.Flags().StringSliceVar(&options.OAuthScopes, "oauth-scopes", nil, tr("Required OAuth scopes"))
 	command.Flags().BoolVar(&options.EnableRunScript, "enable-run-script", false, tr("Enable run_script: trusted local Python execution with your OS privileges (stdio only, not a sandbox)"))
 	command.Flags().StringVar(&options.ScriptPython, "script-python", "", tr("Absolute path of the CPython 3.9+ interpreter for run_script"))
-	command.Flags().BoolVar(&options.UserDeviceLogin, "user-device-login", false, "Require per-requester Console device login via a trusted gateway, Feishu and Redis")
+	command.Flags().BoolVar(&options.UserDeviceLogin, "user-device-login", false, "Require per-requester Console device login via a trusted gateway and Redis (entry app in managed mode, local Feishu app in standalone mode)")
 	command.Flags().StringVar(&options.StaticToken, "mcp-token", "", tr("Static Bearer token clients must present (strong confirmation)"))
 	command.Flags().StringVar(&options.FeishuAppID, "feishu-app-id", "", tr("Feishu app ID for strong confirmation"))
 	command.Flags().StringVar(&options.FeishuAppSecret, "feishu-app-secret", "", tr("Feishu app secret for strong confirmation (prefer VOLCENGINE_MCP_FEISHU_APP_SECRET)"))

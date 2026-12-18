@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fzxbl/mcp-toolify/confirmclient"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -24,6 +25,7 @@ type mcpDeviceLogin struct {
 	allowed map[string]struct{}
 	aead    cipher.AEAD
 	console *ConsoleOAuthClient
+	managed *confirmclient.Client
 	feishu  *feishuClient
 	store   *redisPendingStore
 }
@@ -89,9 +91,16 @@ func newMCPDeviceLogin(o mcpCommandOptions, runtime *strongConfirmRuntime) (*mcp
 	if err != nil {
 		return nil, err
 	}
+	prefix := strings.TrimSuffix(o.RedisKeyPrefix, ":") + ":device:"
+	if o.confirmClient != nil {
+		prefix += "a2a:v1:"
+	} else {
+		prefix += "v1:" + o.FeishuAppID + ":"
+	}
 	return &mcpDeviceLogin{
 		db:      runtime.redis,
-		prefix:  strings.TrimSuffix(o.RedisKeyPrefix, ":") + ":device:v1:" + o.FeishuAppID + ":",
+		prefix:  prefix,
+		managed: o.confirmClient,
 		allowed: requesterAllowlist(o.ConfirmAllowRequesters),
 		aead:    aead,
 		console: NewConsoleOAuthClient(nil),
@@ -137,13 +146,29 @@ func (d *mcpDeviceLogin) resolveGrant(ctx context.Context, id, pinnedLogin strin
 	if _, ok := d.allowed[id]; strings.TrimSpace(id) == "" || (d.allowed != nil && !ok) {
 		return nil, errors.New("device login requires an authorized requester from the trusted gateway")
 	}
+	metadata := mcpRequestMetadataFromContext(ctx)
 	recipient, binding := id, id
-	if d.feishu.identityType != "" {
-		recipient = mcpRequestMetadataFromContext(ctx).Recipient
+	var identities []string
+	if c := d.managed; c != nil {
+		// Authenticate even a cache hit or an STS refresh. A signed open_id
+		// without a tenant-scoped user_id cannot identify a managed grant.
+		signed := metadata.delegation
+		if signed == nil || !validTrustedID(signed.LocalUserID()) || signed.LocalUserID() != id ||
+			signed.IdentityID() != id || metadata.Recipient != id || metadata.Requester != id {
+			return nil, errors.New("managed device login requires a signed user_id")
+		}
+		identities = []string{c.Issuer, c.AgentID, c.Service, signed.TenantKey(), id}
+	} else if metadata.delegation != nil {
+		return nil, errors.New("standalone device login cannot accept a delegation")
+	} else if d.feishu.identityType != "" {
+		recipient = metadata.Recipient
 		if !validTrustedID(recipient) {
 			return nil, errors.New("trusted Feishu recipient required")
 		}
-		data, err := json.Marshal([]string{id, d.feishu.identityType, recipient})
+		identities = []string{id, d.feishu.identityType, recipient}
+	}
+	if identities != nil {
+		data, err := json.Marshal(identities)
 		if err != nil {
 			return nil, err
 		}
@@ -329,12 +354,23 @@ func (d *mcpDeviceLogin) saveGrant(ctx context.Context, key, old string, g *devi
 	return sealed, d.replace(ctx, key, old, sealed, ttl)
 }
 
-func deviceLoginURL(raw, code string) (string, error) {
+func deviceLoginURL(raw, code string, managed bool) (string, error) {
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || code == "" {
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || strings.TrimSpace(code) == "" {
 		return "", errors.New("invalid device authorization URL")
 	}
-	q := u.Query()
+	q, err := url.ParseQuery(u.RawQuery)
+	if managed {
+		// Never forward arbitrary parameters from verification_uri_complete.
+		if err != nil || u.Host != "signin.volcengine.com" || u.EscapedPath() != "/authorize/oauth/device" || u.Fragment != "" {
+			return "", errors.New("invalid managed device authorization URL")
+		}
+		for name, values := range q {
+			if (name != "user_code" && name != "trace_id") || len(values) != 1 {
+				return "", errors.New("invalid managed device authorization parameter")
+			}
+		}
+	}
 	q.Set("user_code", code)
 	u.RawQuery = q.Encode()
 	return u.String(), nil
@@ -358,12 +394,40 @@ func (d *mcpDeviceLogin) login(parent context.Context, id, recipient string) (*d
 	if uri == "" {
 		uri = a.VerificationURI
 	}
-	link, err := deviceLoginURL(uri, a.UserCode)
+	link, err := deviceLoginURL(uri, a.UserCode, d.managed != nil)
 	if err != nil {
 		return nil, err
 	}
 	poll := newDeviceCodePollControl(a.Interval)
 	next := time.Now().Add(poll.interval)
+	if d.managed != nil {
+		delegation := mcpRequestMetadataFromContext(ctx).delegation
+		login, err := delegation.BeginLogin(ctx, "ve", link)
+		if err != nil {
+			return nil, err
+		}
+		completed := false
+		defer func() {
+			if !completed {
+				cleanup, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				_ = login.Finish(cleanup, false)
+			}
+		}()
+		if err := login.Wait(ctx); err != nil {
+			return nil, err
+		}
+		grant, err := d.pollDeviceGrant(ctx, a.DeviceCode, poll, next)
+		if err != nil {
+			return nil, err
+		}
+		if err := login.Finish(ctx, true); err != nil {
+			return nil, err
+		}
+		completed = true
+		return grant, nil
+	}
+
 	token, err := newConfirmToken()
 	if err != nil {
 		return nil, errDeviceStore
@@ -396,14 +460,18 @@ func (d *mcpDeviceLogin) login(parent context.Context, id, recipient string) (*d
 		return nil, errors.New("device login rejected; API call blocked")
 	}
 
-	// A card click alone never grants access. Respect the OAuth polling interval
-	// even when the user clicks before completing the browser flow.
+	return d.pollDeviceGrant(ctx, a.DeviceCode, poll, next)
+}
+
+// A card click alone never grants access. Respect the OAuth polling interval
+// even when the user clicks before completing the browser flow.
+func (d *mcpDeviceLogin) pollDeviceGrant(ctx context.Context, code string, poll deviceCodePollControl, next time.Time) (*deviceGrant, error) {
 	for {
 		if sleepWithContext(ctx, time.Until(next)) != nil || ctx.Err() != nil {
 			return nil, fmt.Errorf("device login interrupted: %w", ctx.Err())
 		}
 		now := time.Now()
-		resp, err := d.console.exchangeToken(ctx, &ConsoleTokenRequest{GrantType: deviceCodeGrantType, DeviceCode: a.DeviceCode, ClientID: ConsoleClientIDCrossDevice, Scope: scopeAllAll}, 1)
+		resp, err := d.console.exchangeToken(ctx, &ConsoleTokenRequest{GrantType: deviceCodeGrantType, DeviceCode: code, ClientID: ConsoleClientIDCrossDevice, Scope: scopeAllAll}, 1)
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}

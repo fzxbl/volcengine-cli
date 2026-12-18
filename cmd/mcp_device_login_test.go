@@ -15,10 +15,14 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/fzxbl/mcp-toolify/confirmclient"
 	"github.com/redis/go-redis/v9"
 )
 
 func TestMCPDeviceLoginIsolation(t *testing.T) {
+	for _, proxy := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
+		t.Setenv(proxy, "")
+	}
 	_, cleanup := withTestConfigDir(t)
 	defer cleanup()
 	t.Setenv("VOLCENGINE_MCP_DEVICE_KEY", base64.StdEncoding.EncodeToString(make([]byte, 32)))
@@ -465,6 +469,28 @@ func TestMCPDeviceLoginRefresh(t *testing.T) {
 	}
 }
 
+func managedDeviceReplica(t *testing.T, mr *miniredis.Miniredis, endpoint string) *volcengineMCPInvoker {
+	t.Helper()
+	o := managedTestOptions(t, endpoint, "write")
+	o.UserDeviceLogin, o.FeishuIdentityType, o.RedisAddr = true, "user_id", mr.Addr()
+	// Even stale standalone settings must never activate local delivery.
+	o.FeishuAppID, o.FeishuAppSecret, o.FeishuCardEncryptKey = "old", "old", "old"
+	runtime, err := newStrongConfirmRuntime(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(runtime.close)
+	d, err := newMCPDeviceLogin(o, runtime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.feishu != nil || d.store != nil || runtime.callback != nil {
+		t.Fatal("legacy login delivery enabled on a managed instance")
+	}
+	d.console = NewConsoleOAuthClient(&ConsoleOAuthClientConfig{EndpointURL: endpoint})
+	return &volcengineMCPInvoker{deviceLogin: d, confirmer: runtime.confirmer, reloadConfig: func() *Configure { panic("accessed shared profile") }}
+}
+
 type deviceApproval func()
 
 func (approve deviceApproval) Confirm(context.Context, confirmOperation) (bool, error) {
@@ -505,23 +531,35 @@ func TestMCPDeviceLoginDuringManagedApproval(t *testing.T) {
 	defer server.Close()
 	t.Setenv("VOLCENGINE_ENDPOINT", server.URL)
 	mr := miniredis.RunT(t)
-	inv := deviceTestReplica(t, mr, server.URL, []string{"alice"})
+	inv := managedDeviceReplica(t, mr, server.URL)
 	d := inv.deviceLogin
-	d.feishu.identityType = "user_id"
-	key := fmt.Sprintf("%s%x", d.prefix, sha256.Sum256([]byte(`["alice","user_id","alice"]`)))
-	for _, replace := range []bool{false, true} {
-		o := managedTestOptions(t, server.URL, "write")
-		req := managedTestRequest(managedTestArgs, "write")
-		delegation, err := o.confirmClient.Verify("call_api", req.RawArguments, req.Meta)
+	key := fmt.Sprintf("%s%x", d.prefix, sha256.Sum256([]byte(`["ve","ops","cloud","tenant","alice"]`)))
+	requestContext := func(tenant, userID, openID string) context.Context {
+		t.Helper()
+		req := managedTestRequestForUser(managedTestArgs, "write", tenant, userID, openID)
+		delegation, err := d.managed.Verify("call_api", req.RawArguments, req.Meta)
 		if err != nil {
 			t.Fatal(err)
 		}
-		ctx := context.WithValue(context.Background(), mcpRequestMetadataContextKey{}, mcpRequestMetadata{Requester: "alice", Recipient: "alice", delegation: delegation})
+		return context.WithValue(context.Background(), mcpRequestMetadataContextKey{}, mcpRequestMetadata{Requester: "alice", Recipient: "alice", delegation: delegation})
+	}
+	ctx := requestContext("tenant", "alice", "ou_alice")
+	for _, replace := range []bool{false, true} {
 		g := deviceGrant{LoginID: "first", STS: &STSCredentials{AccessKeyID: "old"}, RefreshToken: "original", Expires: time.Now().Add(time.Hour), SessionExpires: time.Now().Add(2 * time.Hour)}
 		mr.Set(key, "seed")
 		raw, err := d.saveGrant(ctx, key, "seed", &g)
 		if err != nil {
 			t.Fatal(err)
+		}
+		for _, other := range []context.Context{
+			context.Background(),
+			requestContext("tenant", "", "alice"), // Same allowlisted ID, but only open_id was signed.
+			requestContext("tenant", "bob", "ou_bob"),
+			requestContext("other-tenant", "alice", "ou_alice"),
+		} {
+			if _, err := d.resolveGrant(other, "alice", g.LoginID); err == nil {
+				t.Fatal("grant was reused outside its signed user and tenant")
+			}
 		}
 		inv.confirmer = deviceApproval(func() {
 			if replace {
@@ -537,5 +575,196 @@ func TestMCPDeviceLoginDuringManagedApproval(t *testing.T) {
 		if (!replace && err != nil) || (replace && err != errDeviceExpired) || atomic.LoadInt32(&refreshes) != 1 || atomic.LoadInt32(&calls) != 1 {
 			t.Fatalf("replaced=%v: err=%v refreshes=%d calls=%d", replace, err, refreshes, calls)
 		}
+	}
+}
+
+func TestManagedDeviceLogin(t *testing.T) {
+	for _, proxy := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
+		t.Setenv(proxy, "")
+	}
+	_, cleanup := withTestConfigDir(t)
+	defer cleanup()
+	t.Setenv("VOLCENGINE_MCP_DEVICE_KEY", base64.StdEncoding.EncodeToString(make([]byte, 32)))
+	t.Setenv("VOLCENGINE_LOGIN_HEADERS", "")
+	const baseURL = "https://signin.volcengine.com/authorize/oauth/device"
+	for _, tc := range []struct{ name, want string }{
+		{"approved", "start card wait poll poll finish confirm cloud"},
+		{"unsafe link", "start"},
+		{"undelivered", "start card"},
+		{"declined", "start card wait cancel"},
+		{"timeout", "start card wait cancel"},
+		{"canceled", "start card wait cancel"},
+		{"provider denied", "start card wait poll cancel"},
+		{"late decline", "start card wait poll finish cancel"},
+		{"finish failed", "start card wait poll finish cancel"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			timeout := 8 * time.Second
+			if tc.name == "timeout" {
+				timeout = 600 * time.Millisecond
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
+			defer cancel()
+			req := managedTestRequest(managedTestArgs, "write")
+			envelope := req.Meta[confirmclient.MetaKey].(map[string]any)["context"]
+			var mu sync.Mutex
+			var trace []string
+			var id string
+			firstPoll := true
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				if strings.HasPrefix(r.URL.Path, "/v1/interactions") && (r.Header.Get("X-Confirm-Context") != envelope || r.Header.Get("Authorization") == "") {
+					t.Error("missing signed interaction context")
+				}
+				switch r.Method + " " + r.URL.Path {
+				case "POST " + consoleDeviceAuthorizationPath:
+					trace = append(trace, "start")
+					uri := baseURL + "?trace_id=sample"
+					if tc.name == "unsafe link" {
+						uri += "&device_code=private"
+					}
+					fmt.Fprintf(w, `{"device_code":"private","user_code":"human","verification_uri":%q,"expires_in":120,"interval":1}`, uri)
+				case "POST /v1/interactions":
+					trace = append(trace, "card")
+					var body struct {
+						ID, Kind, Provider, URL string
+						ExpiresAt               time.Time
+					}
+					dec := json.NewDecoder(r.Body)
+					dec.DisallowUnknownFields()
+					until, _ := ctx.Deadline()
+					if dec.Decode(&body) != nil || body.ID == "" || body.Kind != "login" || body.Provider != "ve" ||
+						body.URL != baseURL+"?trace_id=sample&user_code=human" || !body.ExpiresAt.Equal(until) {
+						t.Error("unexpected device login payload")
+					}
+					if tc.name == "undelivered" {
+						http.Error(w, "sensitive", http.StatusForbidden)
+						return
+					}
+					id = body.ID
+					fmt.Fprintf(w, `{"id":%q,"state":"PENDING"}`, id)
+				case "GET /v1/interactions/" + id:
+					trace = append(trace, "wait")
+					if r.URL.Query().Get("waitSeconds") != "25" {
+						t.Error("expected a blocking wait")
+					}
+					if tc.name == "canceled" {
+						cancel()
+					}
+					if tc.name == "timeout" || tc.name == "canceled" {
+						<-r.Context().Done()
+						return
+					}
+					state := "APPROVED"
+					if tc.name == "declined" {
+						state = "DECLINED"
+					}
+					fmt.Fprintf(w, `{"id":%q,"state":%q}`, id, state)
+				case "POST " + consoleTokenPath:
+					trace = append(trace, "poll")
+					if r.FormValue("device_code") != "private" {
+						t.Error("wrong device code")
+					}
+					if tc.name == "provider denied" {
+						http.Error(w, `{"error":"access_denied","error_description":"sensitive"}`, http.StatusBadRequest)
+						return
+					}
+					if tc.name == "approved" && firstPoll {
+						firstPoll = false
+						http.Error(w, `{"error":"authorization_pending"}`, http.StatusBadRequest)
+						return
+					}
+					data, _ := json.Marshal(STSCredentials{AccessKeyID: "signed", SecretAccessKey: "secret", SessionToken: "session"})
+					json.NewEncoder(w).Encode(ConsoleTokenResponse{AccessToken: string(data), ExpiresIn: 900, RefreshToken: "private-refresh"})
+				case "POST /v1/interactions/" + id + "/finish":
+					var body struct{ Success bool }
+					if json.NewDecoder(r.Body).Decode(&body) != nil {
+						t.Error("invalid completion")
+					}
+					state := "CANCELED"
+					if body.Success {
+						trace = append(trace, "finish")
+						state = "COMPLETED"
+						if tc.name == "late decline" {
+							state = "DECLINED"
+						}
+						if tc.name == "finish failed" {
+							http.Error(w, "sensitive", http.StatusForbidden)
+							return
+						}
+					} else {
+						trace = append(trace, "cancel")
+					}
+					fmt.Fprintf(w, `{"id":%q,"state":%q}`, id, state)
+				case "POST /", "GET /":
+					trace = append(trace, "cloud")
+					if !strings.Contains(r.Header.Get("Authorization"), "Credential=signed/") || r.Header.Get("X-Security-Token") != "session" {
+						t.Error("cloud call did not use the authenticated session")
+					}
+					fmt.Fprint(w, `{"ResponseMetadata":{"RequestId":"req","Action":"DescribeInstances","Service":"ecs"},"Result":{"Instances":[]}}`)
+				default:
+					t.Error("unexpected request")
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer server.Close()
+			t.Setenv("VOLCENGINE_ENDPOINT", server.URL)
+			mr := miniredis.RunT(t)
+			inv := managedDeviceReplica(t, mr, server.URL)
+			inv.confirmer = deviceApproval(func() {
+				mu.Lock()
+				defer mu.Unlock()
+				trace = append(trace, "confirm")
+			})
+			reg := &recordingMCPRegistrar{}
+			registerMCPTools(reg, rootSupport, inv, nil, nil, nil, defaultMCPRequesterMetaKey, "user_id")
+			d := inv.deviceLogin
+			handler := (mcpServerRegistrar{client: d.managed, allowed: d.allowed}).verifyCall("call_api", reg.handlers["call_api"])
+			result, err := handler(ctx, req)
+			mu.Lock()
+			defer mu.Unlock()
+			success := tc.name == "approved"
+			if err != nil || result.IsError == success || strings.Join(trace, " ") != tc.want {
+				t.Fatalf("trace=%v, want %q, err=%v", trace, tc.want, err)
+			}
+			out, _ := json.Marshal(result)
+			for _, value := range []string{"https://", "human", "private", "sensitive"} {
+				if strings.Contains(string(out), value) {
+					t.Error("login material or raw upstream errors reached the model")
+				}
+			}
+			keys := mr.Keys()
+			if success {
+				if len(keys) != 1 || mr.TTL(keys[0]) < deviceSessionLifetime-10*time.Second || mr.TTL(keys[0]) > deviceSessionLifetime {
+					t.Fatal("expected exactly one 12-hour grant")
+				}
+				if value, _ := mr.Get(keys[0]); strings.Contains(value, "private") || strings.Contains(value, "session") {
+					t.Error("plaintext session in Redis")
+				}
+			} else if len(keys) != 0 {
+				t.Error("grant or lease remained after failed login")
+			}
+		})
+	}
+}
+
+func TestManagedDeviceLoginURL(t *testing.T) {
+	const base = "https://signin.volcengine.com/authorize/oauth/device"
+	for _, raw := range []string{
+		"https://signin.volcengine.com.example.com/authorize/oauth/device",
+		"https://signin.volcengine.com:8443/authorize/oauth/device",
+		base + "/other",
+		base + "#fragment",
+		base + "?trace_id=1&trace_id=2",
+		base + "?device_code=private",
+	} {
+		if _, err := deviceLoginURL(raw, "new", true); err == nil {
+			t.Fatal("managed login accepted an untrusted link")
+		}
+	}
+	if link, err := deviceLoginURL(base+"?user_code=old", "new", true); err != nil || link != base+"?user_code=new" {
+		t.Fatal("expected the authoritative user code")
 	}
 }

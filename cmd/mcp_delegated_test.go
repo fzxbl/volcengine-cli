@@ -44,8 +44,16 @@ func managedTestOptions(t *testing.T, origin, effect string) mcpCommandOptions {
 }
 
 func managedTestRequest(args, effect string) *protocol.CallToolRequest {
+	return managedTestRequestForUser(args, effect, "tenant", "alice", "ou_alice")
+}
+
+func managedTestRequestForUser(args, effect, tenant, userID, openID string) *protocol.CallToolRequest {
+	id := userID
+	if id == "" {
+		id = openID
+	}
 	digest := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(args)))
-	token := fmt.Sprintf(`{"iss":"ve","aud":"confirm","agentId":"ops","entryAgentId":"entry","rootTaskId":"root","operationId":"op","identityId":"alice","tenantKey":"tenant","openId":"ou_alice","userId":"alice","tool":"call_api","service":"cloud","resource":"prod","skillId":"vm","effect":%q,"taskId":"task","argsDigest":%q,"exp":%d}`, effect, digest, time.Now().Add(time.Minute).Unix())
+	token := fmt.Sprintf(`{"iss":"ve","aud":"confirm","agentId":"ops","entryAgentId":"entry","rootTaskId":"root","operationId":"op","identityId":%q,"tenantKey":%q,"senderTenantKey":%q,"openId":%q,"userId":%q,"tool":"call_api","service":"cloud","resource":"prod","skillId":"vm","effect":%q,"taskId":"task","argsDigest":%q,"exp":%d}`, id, tenant, tenant, openID, userID, effect, digest, time.Now().Add(time.Minute).Unix())
 	payload := base64.RawURLEncoding.EncodeToString([]byte(token))
 	mac := hmac.New(sha256.New, []byte(managedTestSecret))
 	mac.Write([]byte(payload))
@@ -278,19 +286,26 @@ func TestManagedScopeAndDeviceLogin(t *testing.T) {
 	t.Setenv("VOLCENGINE_ACCESS_KEY", "")
 	t.Setenv("VOLCENGINE_SECRET_KEY", "")
 	o.UserDeviceLogin = true
-	o.FeishuAppID, o.FeishuAppSecret, o.FeishuCardEncryptKey, o.RedisAddr = "app", "test", "test", "localhost:6379"
 	o.FeishuIdentityType = "open_id"
-	if err := validateStrongConfirmOptions(o); err == nil {
+	if err := validateStrongConfirmOptions(o); err == nil || !strings.Contains(err.Error(), "user_id") {
 		t.Fatal("app-scoped open_id must not be used across apps")
 	}
 	o.FeishuIdentityType = "user_id"
+	if err := validateStrongConfirmOptions(o); err == nil {
+		t.Fatal("managed device login without Redis")
+	}
+	o.RedisAddr = "localhost:6379"
 	strong, err := newStrongConfirmRuntime(o)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer strong.close()
-	if strong.feishu == nil || strong.callback == nil || strong.confirmer.(*feishuConfirmer).feishu != nil {
-		t.Fatal("login and confirmation channels must stay separate")
+	if strong.redis == nil || strong.store != nil || strong.feishu != nil || strong.callback != nil || strong.confirmer.(*feishuConfirmer).feishu != nil {
+		t.Fatal("managed device login requires Redis but must not initialize legacy delivery")
+	}
+	t.Setenv("VOLCENGINE_MCP_DEVICE_KEY", "")
+	if _, err := newMCPDeviceLogin(o, strong); err == nil {
+		t.Fatal("managed device login without encryption key")
 	}
 }
 

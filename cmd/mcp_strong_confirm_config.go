@@ -87,10 +87,14 @@ func validateStrongConfirmOptions(o mcpCommandOptions) error {
 			_, err := managedStaticCredentials()
 			return err
 		}
-		// The device-login app may differ from the entry app. open_id is app-scoped.
+		// The same person may enter from multiple apps. open_id is app-scoped.
 		if o.FeishuIdentityType != "user_id" {
 			return fmt.Errorf("managed device login requires VOLCENGINE_MCP_FEISHU_IDENTITY_TYPE=user_id")
 		}
+		if o.RedisAddr == "" {
+			return fmt.Errorf("managed device login requires redis-addr (redis)")
+		}
+		return nil
 	}
 	anyConfigured := o.StaticToken != "" || o.FeishuAppID != "" || o.FeishuAppSecret != "" ||
 		o.FeishuCardEncryptKey != "" || o.RedisAddr != ""
@@ -247,10 +251,8 @@ func (r *strongConfirmRuntime) close() {
 	}
 }
 
-// newStrongConfirmRuntime validates the options and, when strong confirmation
-// is enabled, builds the Redis store, Feishu client, auditor, confirmer and
-// callback handler. It returns nil, nil when strong confirmation is not
-// configured.
+// Only standalone instances deliver cards and serve Feishu callbacks.
+// Managed instances use Redis solely for encrypted device grants.
 func newStrongConfirmRuntime(o mcpCommandOptions) (*strongConfirmRuntime, error) {
 	if err := validateStrongConfirmOptions(o); err != nil {
 		return nil, err
@@ -269,6 +271,9 @@ func newStrongConfirmRuntime(o mcpCommandOptions) (*strongConfirmRuntime, error)
 		return &strongConfirmRuntime{confirmer: confirmer}, nil
 	}
 	client := redis.NewClient(&redis.Options{Addr: o.RedisAddr, Username: o.RedisUsername, Password: o.RedisPassword, DB: o.RedisDB})
+	if confirmer.managed {
+		return &strongConfirmRuntime{confirmer: confirmer, redis: client}, nil
+	}
 	prefix := o.RedisKeyPrefix
 	if prefix != "" && !strings.HasSuffix(prefix, ":") {
 		prefix += ":"
@@ -276,9 +281,7 @@ func newStrongConfirmRuntime(o mcpCommandOptions) (*strongConfirmRuntime, error)
 	store := newRedisPendingStore(client, prefix)
 	feishu := newFeishuClient(o.FeishuAppID, o.FeishuAppSecret, o.FeishuCallbackNs)
 	feishu.identityType = o.FeishuIdentityType
-	if !confirmer.managed {
-		confirmer.store, confirmer.feishu = store, feishu
-	}
+	confirmer.store, confirmer.feishu = store, feishu
 	return &strongConfirmRuntime{
 		store: store, feishu: feishu, confirmer: confirmer,
 		callback: newFeishuCallbackHandler(store, o.FeishuCardEncryptKey, auditor),

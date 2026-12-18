@@ -370,7 +370,13 @@ Each `tools/call` requires a signed delegation in `_meta` and an allowlisted act
 
 Local denials take precedence over login and approval. All writes, sensitive reads and locally protected calls wait for approval through the Feishu app where the user started the conversation. The service must successfully claim the decision for that exact operation and argument digest before execution. Decline, timeout or failed claim blocks execution. The card shows the full signed arguments. Fields or query strings that would be redacted on a legacy card are rejected before delivery. The SDK does not retry managed writes.
 
-Static mode requires explicit `VOLCENGINE_ACCESS_KEY` and `VOLCENGINE_SECRET_KEY` at startup. Include `VOLCENGINE_SESSION_TOKEN` for temporary credentials. This mode rejects `--profile`, bypasses ambient credentials including machine roles, and requires no Feishu or Redis setup. Optional `--user-device-login` still needs its dedicated Feishu app, Redis, device encryption key and `VOLCENGINE_MCP_FEISHU_IDENTITY_TYPE=user_id`. Only the login card uses that app, addressed to the signed user ID. App-scoped open IDs cannot be reused across apps.
+Static mode requires explicit `VOLCENGINE_ACCESS_KEY` and `VOLCENGINE_SECRET_KEY` at startup. Include `VOLCENGINE_SESSION_TOKEN` for temporary credentials. This mode rejects `--profile`, bypasses ambient credentials including machine roles, and requires no Feishu or Redis setup.
+
+For per-user login, add `--user-device-login` and set `VOLCENGINE_MCP_FEISHU_IDENTITY_TYPE=user_id`, `VOLCENGINE_MCP_REDIS_ADDR` and `VOLCENGINE_MCP_DEVICE_KEY` (32 random bytes in standard Base64, shared by all replicas). Each call requires a signed `user_id`. The managed service uses no local Feishu client, app secrets or card callback.
+
+The Feishu app where the user entered the conversation delivers both login and operation cards. The login link travels out of band. Device codes and tokens stay out of model input. The tool waits for the user to authorize in the console and click the card, then polls Volcano Engine for credentials. The service must obtain valid credentials and successfully report the result to the entry app before using them. The login deadline is the earliest of five minutes, device code expiry, delegation expiry and the request deadline. Rejection, cancellation, timeout or failed delivery blocks the call. Writes still require separate approval.
+
+Redis stores AES-256-GCM encrypted grants scoped to the prefix, issuer, target agent, service, Feishu tenant and user. The same user may reuse a grant across entry apps within that scope for at most 12 hours. Refreshing credentials never extends this deadline. The managed cache is separate, so users must authorize once after migration.
 
 Unset `MCP_CONFIRM_CONFIG` to retain standalone mode. Empty or invalid configuration fails at startup. Standalone instances reject delegated calls.
 
