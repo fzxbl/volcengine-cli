@@ -356,24 +356,6 @@ VOLCENGINE_REGION
 
 The HTTP server binds to `127.0.0.1:8888` by default. Expose it beyond loopback only with an appropriate authentication and TLS deployment.
 
-## Managed A2A confirmation
-
-Configure a dedicated Streamable HTTP instance with two independent random secrets of at least 32 bytes each. Inject `VOLCENGINE_MCP_TOKEN` for gateway Bearer authentication and `A2A_MCP_SECRET` for delegation verification. Replace the sample identities, scope and service origin with your control plane values. The example treats a read as a write to exercise the approval flow.
-
-```sh
-export VOLCENGINE_MCP_CONFIRM_ALLOW_REQUESTERS='alice,bob'
-export MCP_CONFIRM_CONFIG='{"issuer":"0123abcd","agent_id":"00000000-0000-4000-8000-000000000001","url":"https://ops-runtime.example.com","service":"ops","secret_env":"A2A_MCP_SECRET","scopes":[{"skill_id":"ve.instances","tool":"call_api","resource":"ve/ecs","effect":"write","bindings":{"service":"ecs","api":"DescribeInstances","region":"cn-beijing"}}]}'
-ve mcp --transport streamable-http
-```
-
-Each `tools/call` requires a signed delegation in `_meta` and an allowlisted actor. Only `call_api` is exposed. Bind `service`, `api` and `region` in every scope. Only a `parameters` object may be supplied in addition to those fields. Credential headers, `yes`, duplicate routing fields, conflicting regions and null parameter values are rejected.
-
-Local denials take precedence over login and approval. All writes, sensitive reads and locally protected calls wait for approval through the Feishu app where the user started the conversation. The service must successfully claim the decision for that exact operation and argument digest before execution. Decline, timeout or failed claim blocks execution. The card shows the full signed arguments. Fields or query strings that would be redacted on a legacy card are rejected before delivery. The SDK does not retry managed writes.
-
-Static mode requires explicit `VOLCENGINE_ACCESS_KEY` and `VOLCENGINE_SECRET_KEY` at startup. Include `VOLCENGINE_SESSION_TOKEN` for temporary credentials. This mode rejects `--profile`, bypasses ambient credentials including machine roles, and requires no Feishu or Redis setup. Optional `--user-device-login` still needs its dedicated Feishu app, Redis, device encryption key and `VOLCENGINE_MCP_FEISHU_IDENTITY_TYPE=user_id`. Only the login card uses that app, addressed to the signed user ID. App-scoped open IDs cannot be reused across apps.
-
-Unset `MCP_CONFIRM_CONFIG` to retain standalone mode. Empty or invalid configuration fails at startup. Standalone instances reject delegated calls.
-
 ---
 
 [← Advanced Usage](5-Advanced.md) | MCP Server[(中文)](6-MCP-zh.md) | [Proxy-CLI →](7-ProxyCLI.md)

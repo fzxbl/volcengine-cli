@@ -85,22 +85,12 @@ func (i *volcengineMCPInvoker) CallAPI(ctx context.Context, serviceName, action,
 	}
 	metadata := mcpRequestMetadataFromContext(ctx)
 	var grant *deviceGrant
-	var managed *STSCredentials
-	var requiresApproval bool
 	if i.deviceLogin != nil {
 		// Reject denied actions before sending any login or confirmation message.
-		decision := mcpSafetyAction(policy, safety.CommandInfo{Product: serviceName, ProductAliases: safetyServiceAliases(serviceName), Action: action}, metadata)
-		if decision == safety.ActionDeny {
+		if policy.Check(safety.CommandInfo{Product: serviceName, ProductAliases: safetyServiceAliases(serviceName), Action: action}).Action == safety.ActionDeny {
 			return nil, i.enforceMCPSafety(ctx, policy, serviceName, action, callRegion, parameters, yes)
 		}
-		requiresApproval = decision == safety.ActionConfirm && i.confirmer != nil
 		grant, err = i.deviceLogin.authorize(ctx, metadata.Requester)
-		if err != nil {
-			return nil, err
-		}
-	} else if metadata.delegation != nil {
-		// Pin the explicit account before consuming this operation's approval.
-		managed, err = managedStaticCredentials()
 		if err != nil {
 			return nil, err
 		}
@@ -111,18 +101,10 @@ func (i *volcengineMCPInvoker) CallAPI(ctx context.Context, serviceName, action,
 	var client *mcpResolvedClient
 	if i.deviceLogin != nil {
 		// Pin this grant across human approval. Never switch users or fall back.
-		if (requiresApproval && grant.LoginID != "") || !time.Now().Before(grant.Expires) {
-			if grant.LoginID == "" || !time.Now().Before(grant.SessionExpires) {
-				return nil, errDeviceExpired
-			}
-			grant, err = i.deviceLogin.resolveGrant(ctx, metadata.Requester, grant.LoginID)
-			if err != nil {
-				return nil, err
-			}
+		if !time.Now().Before(grant.Expires) {
+			return nil, fmt.Errorf("device login expired during approval; retry call_api")
 		}
-		client, err = i.staticClient(callRegion, grant.STS, "device-login")
-	} else if managed != nil {
-		client, err = i.staticClient(callRegion, managed, "managed-static")
+		client, err = i.deviceClient(callRegion, grant.STS)
 	} else {
 		client, err = i.resolveClient(callRegion, metadata)
 	}
@@ -248,20 +230,8 @@ func staticMCPCredentials(value *mcpCredentials) *credentials.Credentials {
 	return credentials.NewStaticCredentials(value.AccessKeyID, value.SecretAccessKey, value.SessionToken)
 }
 
-func managedStaticCredentials() (*STSCredentials, error) {
-	sts := &STSCredentials{
-		AccessKeyID:     strings.TrimSpace(os.Getenv("VOLCENGINE_ACCESS_KEY")),
-		SecretAccessKey: strings.TrimSpace(os.Getenv("VOLCENGINE_SECRET_KEY")),
-		SessionToken:    strings.TrimSpace(os.Getenv("VOLCENGINE_SESSION_TOKEN")),
-	}
-	if sts.AccessKeyID == "" || sts.SecretAccessKey == "" {
-		return nil, fmt.Errorf("managed static mode requires VOLCENGINE_ACCESS_KEY and VOLCENGINE_SECRET_KEY")
-	}
-	return sts, nil
-}
-
 // A fresh context with no config prevents profile selection and login-cache writes.
-func (i *volcengineMCPInvoker) staticClient(region string, sts *STSCredentials, source string) (*mcpResolvedClient, error) {
+func (i *volcengineMCPInvoker) deviceClient(region string, sts *STSCredentials) (*mcpResolvedClient, error) {
 	region = resolveMCPRegion(region, i.startupRegion, "", os.Getenv("VOLCENGINE_REGION"))
 	c := NewContext()
 	flag, _ := c.fixedFlags.AddByName("region")
@@ -272,5 +242,5 @@ func (i *volcengineMCPInvoker) staticClient(region string, sts *STSCredentials, 
 	if err != nil {
 		return nil, formatActionError(err)
 	}
-	return &mcpResolvedClient{sdk: sdk, region: region, credentialSource: source}, nil
+	return &mcpResolvedClient{sdk: sdk, region: region, credentialSource: "device-login"}, nil
 }

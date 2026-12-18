@@ -360,23 +360,6 @@ HTTP 服务默认只监听 `127.0.0.1:8888`。只有在正确部署认证和 TLS
 
 [← 高级用法](5-Advanced-zh.md) | MCP 服务[(English)](6-MCP.md) | [Proxy-CLI →](7-ProxyCLI-zh.md)
 
-## A2A 受管确认
-
-将 `MCP_CONFIRM_CONFIG` 设为内联 JSON 可启用专用实例。提前通过密钥管理系统注入两个不同的、各至少 32 字节的随机值，分别用作网关令牌 `VOLCENGINE_MCP_TOKEN` 和委托签名密钥 `A2A_MCP_SECRET`。以下示例把查询实例也设为 `write`，便于验证完整确认流程。部署时请替换来源、目标 Agent、授权范围、服务名和确认服务地址，使其与控制面下发的配置一致。
-
-```sh
-export VOLCENGINE_MCP_CONFIRM_ALLOW_REQUESTERS='alice,bob'
-export MCP_CONFIRM_CONFIG='{"issuer":"0123abcd","agent_id":"00000000-0000-4000-8000-000000000001","url":"https://ops-runtime.example.com","service":"ops","secret_env":"A2A_MCP_SECRET","scopes":[{"skill_id":"ve.instances","tool":"call_api","resource":"ve/ecs","effect":"write","bindings":{"service":"ecs","api":"DescribeInstances","region":"cn-beijing"}}]}'
-ve mcp --transport streamable-http
-```
-
-- 仅支持 Streamable HTTP，使用 Bearer 认证。每次 `tools/call` 都必须携带网关签名的 `_meta` 委托。服务用签名身份校验非空白名单，拒绝请求头云凭证。静态模式须从密钥管理系统注入 `VOLCENGINE_ACCESS_KEY` 和 `VOLCENGINE_SECRET_KEY`，临时凭证还需 `VOLCENGINE_SESSION_TOKEN`。缺少任一密钥时拒绝启动。此模式禁止 `--profile`，不使用本机配置、OIDC 或机器角色，无需配置飞书或 Redis。
-- 只开放 `call_api`。每项授权固定 `service`、`api` 和 `region`，仅允许额外提交 `parameters` 对象。禁止 `yes`、重复的 `Action` 或 `Version`、冲突的地域和空值参数。写操作必须配置为 `write`。
-- 本地 `deny` 优先于登录和确认。所有 `write`、官方预设识别的敏感读取以及本地 `confirm` 规则命中的操作都会同步等待。确认服务通过用户进入当前会话的飞书应用发卡。仅在同一操作和参数获得批准且成功领取一次性凭据后执行。拒绝、超时、校验或领取失败均终止调用。统一卡片展示完整签名参数，原卡片需要脱敏的字段和 URL 查询参数会在发卡前被拦截。云端写请求收到错误时不会自动重试。
-- 可选的 `--user-device-login` 仍需要下文的飞书、Redis 和设备密钥，并且必须配置 `VOLCENGINE_MCP_FEISHU_IDENTITY_TYPE=user_id`。设备授权应用只发送云登录卡，收件人来自签名中的 `user_id`。跨应用无法复用 `open_id`。操作确认仍由入口应用发送。
-
-保留原有独立模式请移除 `MCP_CONFIRM_CONFIG`。空值或配置错误会导致启动失败。独立实例拒绝含委托的请求，受管调用失败也不会回退到固定飞书应用。下文关于请求头与未签名身份字段的说明只适用于独立模式。
-
 ## 多用户设备登录
 
 在已配置飞书强确认、静态网关 token 和 Redis 的服务上，使用 `ve mcp --transport streamable-http --user-device-login` 开启。必须有可信网关提供的用户身份。`VOLCENGINE_MCP_CONFIRM_ALLOW_REQUESTERS` 未设置时不限制人员，显式为空则拒绝所有人。需要独立的 `VOLCENGINE_MCP_DEVICE_KEY`（32 字节随机密钥的标准 Base64 编码，所有副本一致）。不能同时指定 profile。
@@ -387,10 +370,6 @@ ve mcp --transport streamable-http
 
 登录沿用 ve login 的 Console:All:All 范围，实际权限由所选云身份决定。绑定依据是完成设备授权的账号，系统不校验飞书用户和云账号是否同一自然人。登录不代替危险操作的单次确认。公开 API 目录和文档查询不需要登录。
 
-同一用户的授权可跨会话、跨副本复用，从设备授权成功起最长有效 **12 小时**。设备码仅保留在等待请求的进程内。Redis 按前缀、飞书应用和用户身份隔离记录，使用 AES-256-GCM 一起加密 STS 凭证、刷新令牌和授权截止时间。不同环境请使用独立前缀和密钥。密钥轮换时同时切换前缀或清理对应的旧授权记录。
-
-- STS 有效期由火山返回的 `expires_in` 决定。距到期 30 秒以内或已到期时，下次调用会按需刷新。同一用户跨副本并发刷新时，其他请求等待并复用结果。刷新令牌轮换后保存新值，刷新不会延长授权期限。
-- 超过 12 小时或火山明确拒绝刷新令牌时，需要重新完成设备授权。没有刷新令牌的授权（包括旧版缓存）只复用到 STS 到期。临时网络故障会阻止本次调用，并保留授权供下次重试。Redis 或解密失败时阻止调用。
-- 写操作审批仍逐次执行。审批期间 STS 到期时，只允许刷新原登录的凭证。如果授权已过期或被另一登录取代，需要重新发起调用和审批。
+Redis 按前缀、飞书应用和 open_id 隔离，设备码仅保留在等待请求的进程内，使用 AES-256-GCM 加密 STS 凭证，按服务端 expires_in 过期。不同环境请使用独立前缀和密钥。不保存刷新令牌，过期后需重新登录。Redis 或解密失败时阻止调用。密钥轮换时同时切换前缀或清理对应的旧授权记录。
 
 配置 `VOLCENGINE_MCP_FEISHU_IDENTITY_TYPE`（open_id、user_id 或 union_id）启用双身份：`VOLCENGINE_MCP_REQUESTER_META_KEY=identity_id` 用于业务白名单和审计，网关同时覆盖 `feishu_<类型>` 用于设备授权与确认卡片。凭证按业务身份和接收人类型、ID 共同隔离。未配置时保留原单身份模式。

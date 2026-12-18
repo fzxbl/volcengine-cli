@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -10,7 +9,6 @@ import (
 
 	"github.com/ThinkInAIXYZ/go-mcp/protocol"
 	"github.com/ThinkInAIXYZ/go-mcp/server"
-	"github.com/fzxbl/mcp-toolify/confirmclient"
 	"github.com/volcengine/volcengine-cli/internal/apisearch"
 	"github.com/volcengine/volcengine-cli/internal/docs"
 	"github.com/volcengine/volcengine-cli/internal/safety"
@@ -23,80 +21,11 @@ type mcpToolRegistrar interface {
 }
 
 type mcpServerRegistrar struct {
-	server  *server.Server
-	client  *confirmclient.Client
-	allowed map[string]struct{}
+	server *server.Server
 }
 
 func (r mcpServerRegistrar) RegisterTool(tool *protocol.Tool, handler mcpToolHandler) {
-	if r.client != nil {
-		if tool.Name != "call_api" {
-			return
-		}
-		tool.RawInputSchema = mcpCallAPIInputSchema("")
-	}
-	r.server.RegisterTool(tool, r.verifyCall(tool.Name, handler))
-}
-
-// Verify before evaluating the safety policy or initiating device login. Never
-// forward a delegated call to a legacy service, even if it carries a valid token.
-func (r mcpServerRegistrar) verifyCall(tool string, next mcpToolHandler) mcpToolHandler {
-	return func(ctx context.Context, request *protocol.CallToolRequest) (*protocol.CallToolResult, error) {
-		d, err := r.client.Verify(tool, request.RawArguments, request.Meta)
-		if err != nil {
-			return mcpErrorResult(fmt.Errorf("invalid MCP delegation")), nil
-		}
-		if d == nil {
-			return next(ctx, request)
-		}
-		if _, ok := r.allowed[d.IdentityID()]; !ok || !validTrustedID(d.IdentityID()) {
-			return mcpErrorResult(fmt.Errorf("requester is not in the managed allowlist")), nil
-		}
-		if tool != "call_api" || d.Binding("service") == "" || d.Binding("api") == "" ||
-			!mcpRegionPattern.MatchString(d.Binding("region")) || mcpRequestMetadataFromContext(ctx).Credentials != nil {
-			return mcpErrorResult(fmt.Errorf("managed call requires fixed service, api and region and no credential override")), nil
-		}
-		// Decode only the authenticated canonical object. Never trust an alternate
-		// decoded map, per-request credential header, requester or recipient.
-		input := &protocol.CallToolRequest{Name: tool, RawArguments: d.Arguments()}
-		dec := json.NewDecoder(bytes.NewReader(input.RawArguments))
-		dec.UseNumber()
-		if err := dec.Decode(&input.Arguments); err != nil {
-			return mcpErrorResult(fmt.Errorf("invalid signed arguments")), nil
-		}
-		for key, value := range input.Arguments {
-			switch key {
-			case "service", "api", "region":
-				// Exact string bindings were checked by Verify.
-			case "parameters":
-				params, ok := value.(map[string]any)
-				if !ok {
-					return mcpErrorResult(fmt.Errorf("parameters must be an object")), nil
-				}
-				// The SDK appends arbitrary parameter keys to the query and
-				// cannot serialize null form values. Keep routing unambiguous.
-				for field, param := range params {
-					switch strings.ToLower(strings.TrimSpace(field)) {
-					case "action", "version":
-						return mcpErrorResult(fmt.Errorf("reserved API parameter")), nil
-					case "region", "regionid":
-						if param != d.Binding("region") {
-							return mcpErrorResult(fmt.Errorf("region differs from signed scope")), nil
-						}
-					}
-					if param == nil {
-						return mcpErrorResult(fmt.Errorf("null API parameter")), nil
-					}
-				}
-			default:
-				return mcpErrorResult(fmt.Errorf("unexpected managed argument")), nil
-			}
-		}
-		ctx, cancel := context.WithDeadline(ctx, d.Deadline())
-		defer cancel()
-		meta := mcpRequestMetadata{delegation: d, Requester: d.IdentityID(), Recipient: d.UserID()}
-		return next(context.WithValue(ctx, mcpRequestMetadataContextKey{}, meta), input)
-	}
+	r.server.RegisterTool(tool, handler)
 }
 
 type mcpAPIInvoker interface {
@@ -124,10 +53,6 @@ func mcpCallAPIInputSchema(approvalDescription string) json.RawMessage {
 			"yes":        {Type: "boolean", Description: approvalDescription},
 		},
 		Required: []string{"service", "api"},
-	}
-	if approvalDescription == "" {
-		delete(schema.Properties, "yes")
-		schema.Required = append(schema.Required, "region")
 	}
 	// This closed type contains only strings, booleans, maps and slices, so
 	// marshaling cannot fail. Descriptions are escaped by encoding/json.
@@ -273,7 +198,7 @@ func registerMCPTools(registrar mcpToolRegistrar, support *RootSupport, invoker 
 			return mcpErrorResult(err), nil
 		}
 		requester, _ := request.Meta[requesterMetaKey].(string)
-		if identityType != "" && mcpRequestMetadataFromContext(ctx).delegation == nil {
+		if identityType != "" {
 			recipient, _ := request.Meta["feishu_"+identityType].(string)
 			if !validTrustedID(requester) || !validTrustedID(recipient) {
 				return mcpErrorResult(fmt.Errorf("trusted business and Feishu identities required")), nil

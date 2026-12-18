@@ -500,11 +500,6 @@ func (s *SdkClient) CallSdkWithContext(ctx context.Context, info SdkClientInfo, 
 	req := c.NewRequest(op, input, output)
 	if ctx != nil {
 		req.SetContext(ctx)
-		if d := mcpRequestMetadataFromContext(ctx).delegation; d != nil && d.IsWrite() {
-			// A lost response does not prove the operation failed. Never
-			// repeat a managed write using an already claimed approval.
-			req.Retryer = client.DefaultRetryer{NumMaxRetries: 0}
-		}
 	}
 	applySdkRequestHeaders(req, info)
 	// The SDK query build handler canonicalizes JSON Content-Type while encoding

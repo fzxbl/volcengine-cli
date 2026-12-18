@@ -28,49 +28,10 @@ type mcpDeviceLogin struct {
 	store   *redisPendingStore
 }
 
-// Only the encrypted Redis value contains refresh material. Device codes
-// stay in the waiting goroutine. LoginID binds approvals to this login.
+// Device codes stay in the waiting goroutine. Only cache verified STS credentials.
 type deviceGrant struct {
-	Expires         time.Time // STS expiry, capped at SessionExpires
-	STS             *STSCredentials
-	LoginID         string
-	SessionExpires  time.Time
-	RefreshToken    string `json:",omitempty"`
-	RefreshingUntil time.Time
-}
-
-const (
-	deviceSessionLifetime = 12 * time.Hour
-	deviceRefreshAhead    = 30 * time.Second
-)
-
-// An omitted refresh_token keeps the previous one. A rotated token replaces it.
-// Neither the STS lifetime nor a refresh may extend the original deadline.
-func (g *deviceGrant) setCredentials(resp *ConsoleTokenResponse, issued time.Time) error {
-	sts, err := ParseSTSCredentials(resp.AccessToken)
-	if err != nil || resp.ExpiresIn <= 0 {
-		return errors.New("invalid device login credentials")
-	}
-	if g.SessionExpires.IsZero() {
-		g.SessionExpires = issued.Add(deviceSessionLifetime)
-	}
-	g.Expires = g.SessionExpires
-	if resp.ExpiresIn < int(deviceSessionLifetime/time.Second) {
-		if until := issued.Add(time.Duration(resp.ExpiresIn) * time.Second); until.Before(g.Expires) {
-			g.Expires = until
-		}
-	}
-	if !issued.Before(g.Expires) || time.Until(g.Expires) < time.Millisecond {
-		return errors.New("expired device login credentials")
-	}
-	if strings.TrimSpace(resp.RefreshToken) != "" {
-		g.RefreshToken = resp.RefreshToken
-	}
-	if g.RefreshToken == "" {
-		g.SessionExpires = g.Expires
-	}
-	g.STS = sts
-	return nil
+	Expires time.Time
+	STS     *STSCredentials
 }
 
 func newMCPDeviceLogin(o mcpCommandOptions, runtime *strongConfirmRuntime) (*mcpDeviceLogin, error) {
@@ -101,9 +62,8 @@ func newMCPDeviceLogin(o mcpCommandOptions, runtime *strongConfirmRuntime) (*mcp
 }
 
 var (
-	errDeviceExpired = errors.New("device login expired or replaced; retry call_api")
-	errDeviceStore   = errors.New("device login state unavailable; API call blocked")
-	errDeviceBusy    = errors.New("device login in progress; wait before retrying call_api")
+	errDeviceStore = errors.New("device login state unavailable; API call blocked")
+	errDeviceBusy  = errors.New("device login in progress; wait before retrying call_api")
 )
 
 const maxDeviceLoginWait = 5 * time.Minute
@@ -128,12 +88,6 @@ func (d *mcpDeviceLogin) replace(ctx context.Context, key, old, next string, ttl
 }
 
 func (d *mcpDeviceLogin) authorize(ctx context.Context, id string) (*deviceGrant, error) {
-	return d.resolveGrant(ctx, id, "")
-}
-
-// A pinned login can refresh STS during a human approval, but must never
-// start a new login or use another cloud account for the approved action.
-func (d *mcpDeviceLogin) resolveGrant(ctx context.Context, id, pinnedLogin string) (*deviceGrant, error) {
 	if _, ok := d.allowed[id]; strings.TrimSpace(id) == "" || (d.allowed != nil && !ok) {
 		return nil, errors.New("device login requires an authorized requester from the trusted gateway")
 	}
@@ -150,68 +104,29 @@ func (d *mcpDeviceLogin) resolveGrant(ctx context.Context, id, pinnedLogin strin
 		binding = string(data)
 	}
 	key := fmt.Sprintf("%s%x", d.prefix, sha256.Sum256([]byte(binding)))
-	for {
-		raw, g, err := d.readGrant(ctx, key)
-		if err != nil {
-			return nil, err
+	raw, err := d.db.Get(ctx, key).Result()
+	if err != nil && err != redis.Nil {
+		return nil, errDeviceStore
+	}
+	var g deviceGrant
+	if err == nil {
+		if strings.HasPrefix(raw, "busy:") {
+			return nil, errDeviceBusy
 		}
-		if pinnedLogin != "" && pinnedLogin != g.LoginID {
-			return nil, errDeviceExpired
+		size := d.aead.NonceSize()
+		if len(raw) <= size || raw[0] != '1' {
+			return nil, errDeviceStore
 		}
-		now := time.Now()
-		if g.STS == nil || !now.Before(g.SessionExpires) {
-			if pinnedLogin != "" {
-				return nil, errDeviceExpired
-			}
-			return d.loginAndStore(ctx, id, recipient, key, raw)
+		data, err := d.aead.Open(nil, []byte(raw[1:1+size]), []byte(raw[1+size:]), []byte(key))
+		if err != nil || json.Unmarshal(data, &g) != nil {
+			return nil, errDeviceStore
 		}
-		// If STS covers the rest of the session, never refresh near the
-		// hard deadline. Older and STS-only grants also take this path.
-		if !g.Expires.Before(g.SessionExpires) || g.Expires.Sub(now) > deviceRefreshAhead {
+		// Legacy pending codes have no interactive card. Replace them under CAS.
+		if g.STS != nil && time.Now().Before(g.Expires) {
 			return &g, nil
 		}
-		grant, err := d.refresh(ctx, key, raw, g)
-		if err == errDeviceBusy {
-			// A different replica owns the refresh. Read its rotated grant.
-			if err := sleepWithContext(ctx, 100*time.Millisecond); err != nil {
-				return nil, err
-			}
-			continue
-		}
-		if err == errDeviceExpired && pinnedLogin == "" {
-			continue // rejected refresh token was removed under CAS
-		}
-		return grant, err
 	}
-}
 
-func (d *mcpDeviceLogin) readGrant(ctx context.Context, key string) (string, deviceGrant, error) {
-	var g deviceGrant
-	raw, err := d.db.Get(ctx, key).Result()
-	if err == redis.Nil {
-		return "", g, nil
-	}
-	if err != nil {
-		return "", g, errDeviceStore
-	}
-	if strings.HasPrefix(raw, "busy:") {
-		return "", g, errDeviceBusy
-	}
-	size := d.aead.NonceSize()
-	if len(raw) <= size || raw[0] != '1' {
-		return "", g, errDeviceStore
-	}
-	data, err := d.aead.Open(nil, []byte(raw[1:1+size]), []byte(raw[1+size:]), []byte(key))
-	if err != nil || json.Unmarshal(data, &g) != nil {
-		return "", g, errDeviceStore
-	}
-	if g.SessionExpires.IsZero() || g.RefreshToken == "" {
-		g.SessionExpires = g.Expires // legacy or STS-only grant
-	}
-	return raw, g, nil
-}
-
-func (d *mcpDeviceLogin) loginAndStore(ctx context.Context, id, recipient, key, raw string) (*deviceGrant, error) {
 	token, err := newConfirmToken()
 	if err != nil {
 		return nil, errDeviceStore
@@ -243,90 +158,21 @@ func (d *mcpDeviceLogin) loginAndStore(ctx context.Context, id, recipient, key, 
 	if err != nil {
 		return nil, err
 	}
-	grant.LoginID = token
-	if _, err := d.saveGrant(ctx, key, lease, grant); err != nil {
-		return nil, err
-	}
-	committed = true
-	return grant, nil
-}
-
-// Keep the grant encrypted and recoverable if a refresher exits. A fresh AEAD
-// nonce makes each lease unique, so a late owner cannot overwrite a newer one.
-func (d *mcpDeviceLogin) refresh(ctx context.Context, key, raw string, g deviceGrant) (*deviceGrant, error) {
-	now := time.Now()
-	if now.Before(g.RefreshingUntil) {
-		return nil, errDeviceBusy
-	}
-	g.RefreshingUntil = now.Add(consoleTokenRequestTimeout + 5*time.Second)
-	lease, err := d.saveGrant(ctx, key, raw, &g)
-	if err != nil {
-		return nil, err
-	}
-	// Do not replay a rotating refresh token on network errors.
-	reqCtx, cancel := context.WithDeadline(ctx, g.SessionExpires)
-	defer cancel()
-	issued := time.Now()
-	resp, err := d.console.exchangeToken(reqCtx, &ConsoleTokenRequest{
-		GrantType: "refresh_token", ClientID: ConsoleClientIDCrossDevice,
-		Scope: scopeAllAll, RefreshToken: g.RefreshToken,
-	}, 1)
-
-	// Finish the CAS even if the client disconnected during token rotation.
-	commit, done := context.WithTimeout(context.Background(), 2*time.Second)
-	defer done()
-	if err != nil {
-		if time.Until(g.SessionExpires) < time.Millisecond {
-			return nil, errDeviceExpired
-		}
-		var apiErr *ConsoleOAuthAPIError
-		if errors.As(err, &apiErr) && !apiErr.IsRetryable() {
-			switch apiErr.Response.Error {
-			case "invalid_grant", "expired_token", "invalid_token", "invalid_refresh_token", "access_denied":
-				if err := d.replace(commit, key, lease, "", 0); err != nil {
-					return nil, err
-				}
-				return nil, errDeviceExpired
-			}
-		}
-		// Preserve the original grant on transient failures. Never expose
-		// upstream error bodies or continue with expired credentials.
-		if restoreErr := d.replace(commit, key, lease, raw, time.Until(g.SessionExpires)); restoreErr != nil {
-			return nil, restoreErr
-		}
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		return nil, errors.New("device login refresh failed; retry call_api")
-	}
-	if err := g.setCredentials(resp, issued); err != nil {
-		if dropErr := d.replace(commit, key, lease, "", 0); dropErr != nil {
-			return nil, dropErr
-		}
-		return nil, err
-	}
-	g.RefreshingUntil = time.Time{}
-	if _, err := d.saveGrant(commit, key, lease, &g); err != nil {
-		return nil, err
-	}
-	return &g, nil
-}
-
-func (d *mcpDeviceLogin) saveGrant(ctx context.Context, key, old string, g *deviceGrant) (string, error) {
+	g = *grant
 	data, err := json.Marshal(g)
 	if err != nil {
-		return "", errDeviceStore
+		return nil, errDeviceStore
 	}
 	nonce := make([]byte, d.aead.NonceSize())
 	if _, err = rand.Read(nonce); err != nil {
-		return "", errDeviceStore
+		return nil, errDeviceStore
 	}
-	sealed := "1" + string(d.aead.Seal(nonce, nonce, data, []byte(key)))
-	ttl := time.Until(g.SessionExpires)
-	if ttl < time.Millisecond {
-		return "", errDeviceExpired
+	sealed := d.aead.Seal(nonce, nonce, data, []byte(key))
+	if err := d.replace(ctx, key, lease, "1"+string(sealed), time.Until(g.Expires)); err != nil {
+		return nil, err
 	}
-	return sealed, d.replace(ctx, key, old, sealed, ttl)
+	committed = true
+	return &g, nil
 }
 
 func deviceLoginURL(raw, code string) (string, error) {
@@ -414,10 +260,11 @@ func (d *mcpDeviceLogin) login(parent context.Context, id, recipient string) (*d
 			next = time.Now().Add(poll.interval)
 			continue
 		}
-		var grant deviceGrant
-		if err := grant.setCredentials(resp, now); err != nil {
-			return nil, err
+		sts, err := ParseSTSCredentials(resp.AccessToken)
+		expires := now.Add(time.Duration(resp.ExpiresIn) * time.Second)
+		if err != nil || time.Until(expires) < time.Millisecond {
+			return nil, errors.New("invalid device login credentials")
 		}
-		return &grant, nil
+		return &deviceGrant{STS: sts, Expires: expires}, nil
 	}
 }

@@ -7,21 +7,6 @@ import (
 	"github.com/volcengine/volcengine-cli/internal/safety"
 )
 
-var managedReadPolicy = func() *safety.Policy {
-	rules, _ := safety.PresetRules(safety.PresetConfirmWrites)
-	return &safety.Policy{Enabled: true, Rules: rules}
-}()
-
-func mcpSafetyAction(policy *safety.Policy, info safety.CommandInfo, metadata mcpRequestMetadata) safety.Action {
-	action := policy.Check(info).Action
-	// A broader local allow must not bypass a managed write or sensitive read.
-	if d := metadata.delegation; d != nil && action != safety.ActionDeny &&
-		(d.IsWrite() || managedReadPolicy.Check(info).Action != safety.ActionAllow) {
-		return safety.ActionConfirm
-	}
-	return action
-}
-
 // enforceMCPSafety is the call_api safety gate. When a strong confirmer is
 // configured, a confirm rule is approved only by the confirmer's decision and
 // the model-supplied yes flag is ignored. Without a confirmer the legacy
@@ -29,15 +14,8 @@ func mcpSafetyAction(policy *safety.Policy, info safety.CommandInfo, metadata mc
 func (i *volcengineMCPInvoker) enforceMCPSafety(ctx context.Context, policy *safety.Policy, product, action, region string, params map[string]interface{}, yes bool) error {
 	retry := tr("call the same MCP tool again with yes=true")
 	denied := safetyDeniedForModel()
-	info := safety.CommandInfo{Product: product, ProductAliases: safetyServiceAliases(product), Action: action}
-	metadata := mcpRequestMetadataFromContext(ctx)
-	decision := mcpSafetyAction(policy, info, metadata)
-	if d := metadata.delegation; d != nil && decision != safety.ActionDeny {
-		if i.confirmer == nil || d.Binding("service") != product || d.Binding("api") != action || d.Binding("region") != region {
-			return fmt.Errorf("operation does not match signed scope")
-		}
-	}
-	switch decision {
+	result := policy.Check(safety.CommandInfo{Product: product, ProductAliases: safetyServiceAliases(product), Action: action})
+	switch result.Action {
 	case safety.ActionDeny:
 		// Never skippable: reuse the shared path with confirmation skipping off.
 		return enforceGivenSafetyPolicy(policy, product, action, false, false, retry, denied)
@@ -45,6 +23,7 @@ func (i *volcengineMCPInvoker) enforceMCPSafety(ctx context.Context, policy *saf
 		if i.confirmer == nil {
 			return enforceGivenSafetyPolicy(policy, product, action, yes, false, retry, denied)
 		}
+		metadata := mcpRequestMetadataFromContext(ctx)
 		approved, err := i.confirmer.Confirm(ctx, confirmOperation{
 			Product:   product,
 			Action:    action,
