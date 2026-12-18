@@ -86,11 +86,14 @@ func (i *volcengineMCPInvoker) CallAPI(ctx context.Context, serviceName, action,
 	metadata := mcpRequestMetadataFromContext(ctx)
 	var grant *deviceGrant
 	var managed *STSCredentials
+	var requiresApproval bool
 	if i.deviceLogin != nil {
 		// Reject denied actions before sending any login or confirmation message.
-		if policy.Check(safety.CommandInfo{Product: serviceName, ProductAliases: safetyServiceAliases(serviceName), Action: action}).Action == safety.ActionDeny {
+		decision := mcpSafetyAction(policy, safety.CommandInfo{Product: serviceName, ProductAliases: safetyServiceAliases(serviceName), Action: action}, metadata)
+		if decision == safety.ActionDeny {
 			return nil, i.enforceMCPSafety(ctx, policy, serviceName, action, callRegion, parameters, yes)
 		}
+		requiresApproval = decision == safety.ActionConfirm && i.confirmer != nil
 		grant, err = i.deviceLogin.authorize(ctx, metadata.Requester)
 		if err != nil {
 			return nil, err
@@ -108,7 +111,7 @@ func (i *volcengineMCPInvoker) CallAPI(ctx context.Context, serviceName, action,
 	var client *mcpResolvedClient
 	if i.deviceLogin != nil {
 		// Pin this grant across human approval. Never switch users or fall back.
-		if !time.Now().Before(grant.Expires) {
+		if (requiresApproval && grant.LoginID != "") || !time.Now().Before(grant.Expires) {
 			if grant.LoginID == "" || !time.Now().Before(grant.SessionExpires) {
 				return nil, errDeviceExpired
 			}

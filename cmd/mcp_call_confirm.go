@@ -12,6 +12,16 @@ var managedReadPolicy = func() *safety.Policy {
 	return &safety.Policy{Enabled: true, Rules: rules}
 }()
 
+func mcpSafetyAction(policy *safety.Policy, info safety.CommandInfo, metadata mcpRequestMetadata) safety.Action {
+	action := policy.Check(info).Action
+	// A broader local allow must not bypass a managed write or sensitive read.
+	if d := metadata.delegation; d != nil && action != safety.ActionDeny &&
+		(d.IsWrite() || managedReadPolicy.Check(info).Action != safety.ActionAllow) {
+		return safety.ActionConfirm
+	}
+	return action
+}
+
 // enforceMCPSafety is the call_api safety gate. When a strong confirmer is
 // configured, a confirm rule is approved only by the confirmer's decision and
 // the model-supplied yes flag is ignored. Without a confirmer the legacy
@@ -20,19 +30,14 @@ func (i *volcengineMCPInvoker) enforceMCPSafety(ctx context.Context, policy *saf
 	retry := tr("call the same MCP tool again with yes=true")
 	denied := safetyDeniedForModel()
 	info := safety.CommandInfo{Product: product, ProductAliases: safetyServiceAliases(product), Action: action}
-	result := policy.Check(info)
 	metadata := mcpRequestMetadataFromContext(ctx)
-	if d := metadata.delegation; d != nil && result.Action != safety.ActionDeny {
+	decision := mcpSafetyAction(policy, info, metadata)
+	if d := metadata.delegation; d != nil && decision != safety.ActionDeny {
 		if i.confirmer == nil || d.Binding("service") != product || d.Binding("api") != action || d.Binding("region") != region {
 			return fmt.Errorf("operation does not match signed scope")
 		}
-		// Even if a local allow rule is broader, a delegated read must never
-		// silently execute a mutation. Reuse the official safety preset.
-		if d.IsWrite() || managedReadPolicy.Check(info).Action != safety.ActionAllow {
-			result.Action = safety.ActionConfirm
-		}
 	}
-	switch result.Action {
+	switch decision {
 	case safety.ActionDeny:
 		// Never skippable: reuse the shared path with confirmation skipping off.
 		return enforceGivenSafetyPolicy(policy, product, action, false, false, retry, denied)

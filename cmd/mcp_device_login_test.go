@@ -464,3 +464,78 @@ func TestMCPDeviceLoginRefresh(t *testing.T) {
 		t.Fatal("missing pinned grant prompted for new login during approval")
 	}
 }
+
+type deviceApproval func()
+
+func (approve deviceApproval) Confirm(context.Context, confirmOperation) (bool, error) {
+	approve()
+	return true, nil
+}
+
+func TestMCPDeviceLoginDuringManagedApproval(t *testing.T) {
+	_, cleanup := withTestConfigDir(t)
+	defer cleanup()
+	t.Setenv("VOLCENGINE_MCP_DEVICE_KEY", base64.StdEncoding.EncodeToString(make([]byte, 32)))
+	t.Setenv("VOLCENGINE_LOGIN_HEADERS", "")
+	for _, proxy := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
+		t.Setenv(proxy, "")
+	}
+	var refreshes, calls int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case consoleTokenPath:
+			atomic.AddInt32(&refreshes, 1)
+			if r.FormValue("refresh_token") != "original" {
+				t.Error("wrong refresh token")
+			}
+			data, _ := json.Marshal(STSCredentials{AccessKeyID: "renewed", SecretAccessKey: "test", SessionToken: "renewed-session"})
+			json.NewEncoder(w).Encode(ConsoleTokenResponse{AccessToken: string(data), ExpiresIn: 900})
+		case "/":
+			atomic.AddInt32(&calls, 1)
+			if !strings.Contains(r.Header.Get("Authorization"), "Credential=renewed/") || r.Header.Get("X-Security-Token") != "renewed-session" {
+				t.Error("cloud call did not use renewed STS")
+			}
+			fmt.Fprint(w, `{"ResponseMetadata":{"RequestId":"req","Action":"DescribeInstances","Service":"ecs"},"Result":{"Instances":[]}}`)
+		default:
+			t.Error("unexpected login during approval")
+			w.WriteHeader(400)
+		}
+	}))
+	defer server.Close()
+	t.Setenv("VOLCENGINE_ENDPOINT", server.URL)
+	mr := miniredis.RunT(t)
+	inv := deviceTestReplica(t, mr, server.URL, []string{"alice"})
+	d := inv.deviceLogin
+	d.feishu.identityType = "user_id"
+	key := fmt.Sprintf("%s%x", d.prefix, sha256.Sum256([]byte(`["alice","user_id","alice"]`)))
+	for _, replace := range []bool{false, true} {
+		o := managedTestOptions(t, server.URL, "write")
+		req := managedTestRequest(managedTestArgs, "write")
+		delegation, err := o.confirmClient.Verify("call_api", req.RawArguments, req.Meta)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := context.WithValue(context.Background(), mcpRequestMetadataContextKey{}, mcpRequestMetadata{Requester: "alice", Recipient: "alice", delegation: delegation})
+		g := deviceGrant{LoginID: "first", STS: &STSCredentials{AccessKeyID: "old"}, RefreshToken: "original", Expires: time.Now().Add(time.Hour), SessionExpires: time.Now().Add(2 * time.Hour)}
+		mr.Set(key, "seed")
+		raw, err := d.saveGrant(ctx, key, "seed", &g)
+		if err != nil {
+			t.Fatal(err)
+		}
+		inv.confirmer = deviceApproval(func() {
+			if replace {
+				g.LoginID = "different"
+			} else {
+				g.Expires = time.Now().Add(-time.Minute)
+			}
+			if _, err := d.saveGrant(ctx, key, raw, &g); err != nil {
+				t.Fatal(err)
+			}
+		})
+		_, err = inv.CallAPI(ctx, "ecs", "DescribeInstances", "cn-beijing", map[string]any{"MaxResults": 1}, false)
+		if (!replace && err != nil) || (replace && err != errDeviceExpired) || atomic.LoadInt32(&refreshes) != 1 || atomic.LoadInt32(&calls) != 1 {
+			t.Fatalf("replaced=%v: err=%v refreshes=%d calls=%d", replace, err, refreshes, calls)
+		}
+	}
+}
