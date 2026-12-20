@@ -2,14 +2,15 @@ package cmd
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
-	"strings"
 	"time"
+
+	"github.com/fzxbl/mcp-toolify/confirmclient"
 )
 
 // mcpConfirmer asks a human to approve a high-risk operation.
@@ -18,38 +19,43 @@ type mcpConfirmer interface {
 	Confirm(ctx context.Context, op confirmOperation) (bool, error)
 }
 
-// feishuConfirmer shares allowlist and audit checks across both modes.
-// Managed instances never create a local operation card or consume its callback.
-type feishuConfirmer struct {
+// confirmOperation 描述待用户确认的一次高危操作。
+type confirmOperation struct {
+	Product, Action, Region, Requester string
+
+	// Purpose 是 _meta.purpose 里模型自述的调用目的（未经校验），只供审批人参考与审计。
+	Purpose string
+	Params  map[string]interface{}
+}
+
+// paramsSummary 返回脱敏并截断后的参数摘要。
+func paramsSummary(params map[string]interface{}) string {
+	if len(params) == 0 {
+		return "(无)"
+	}
+	b, err := json.Marshal(sanitizeDebugValue(params))
+	if err != nil {
+		return "(无法展示)"
+	}
+	return truncateDebugString(redactSensitiveText(string(b)), 500)
+}
+
+type elicitationConfirmer struct {
 	managed bool
-	store   pendingStore
-	feishu  *feishuClient
 	auditor confirmAuditor
 	timeout time.Duration
 	replica string
 	// allowlist restricts who may request a confirmation. nil disables it;
-	// a non-nil set (possibly empty) rejects requesters outside it without
-	// sending a card.
+	// a non-nil set (possibly empty) rejects requesters outside it before elicitation.
 	allowlist map[string]struct{}
 }
 
-func (c *feishuConfirmer) requesterAllowed(id string) bool {
+func (c *elicitationConfirmer) requesterAllowed(id string) bool {
 	if c.allowlist == nil {
 		return true
 	}
 	_, ok := c.allowlist[id]
 	return ok
-}
-
-// pendingTTLMargin keeps the pending record alive slightly past the wait timeout.
-const pendingTTLMargin = 30 * time.Second
-
-func newConfirmToken() (string, error) {
-	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(b), nil
 }
 
 // paramsDigest is a short stable digest of the redacted parameter summary.
@@ -64,7 +70,7 @@ func sensitiveManagedArguments(params map[string]any, signed []byte) bool {
 	return len(params) != 0 && !reflect.DeepEqual(params, sanitizeDebugValue(params)) || redactSensitiveText(raw) != raw
 }
 
-func (c *feishuConfirmer) Confirm(ctx context.Context, op confirmOperation) (bool, error) {
+func (c *elicitationConfirmer) Confirm(ctx context.Context, op confirmOperation) (bool, error) {
 	ev := confirmAuditEvent{
 		Requester:    op.Requester,
 		Product:      op.Product,
@@ -92,67 +98,33 @@ func (c *feishuConfirmer) Confirm(ctx context.Context, op confirmOperation) (boo
 		ev.EnforcedBy = "allowlist"
 		return reject("rejected", fmt.Errorf("requester %s is not in the strong confirmation allowlist", op.Requester))
 	}
+	var err error
 	if c.managed {
 		d := mcpRequestMetadataFromContext(ctx).delegation
 		if d == nil || d.IdentityID() != op.Requester {
 			return reject("rejected", errors.New("missing signed confirmation context"))
 		}
 		ev.EnforcedBy = "delegation"
-		// The generic template must display the exact signed arguments. Do not
-		// pass values the original card would redact to that template.
+		// The generic template displays signed arguments in full.
 		if sensitiveManagedArguments(op.Params, d.Arguments()) {
 			return reject("rejected", errors.New("sensitive arguments cannot be displayed for confirmation"))
 		}
-		receipt, err := d.Claim(ctx, c.timeout, nil)
-		ev.Token = receipt
-		if err != nil {
-			return reject("rejected", err)
-		}
-		ev.Operator, ev.Decision, ev.DecidedAt = d.IdentityID(), "approved", time.Now()
-		c.auditor.Log(ev)
-		return true, nil
-	}
-	recipient := op.Recipient
-	if c.feishu.identityType == "" {
-		recipient = op.Requester
-	}
-	if !validTrustedID(recipient) {
-		return reject("rejected", errors.New("trusted Feishu recipient required"))
-	}
-	token, err := newConfirmToken()
-	if err != nil {
-		return reject("rejected", fmt.Errorf("generate confirmation token: %w", err))
-	}
-	ev.Token = token
-
-	rec := pendingRecord{
-		Requester: op.Requester, Recipient: recipient, IdentityType: c.feishu.recipientType(),
-		Product: op.Product, Action: op.Action, Region: op.Region,
-		Params: paramsSummary(op.Params), Purpose: clipPurpose(op.Purpose),
-	}
-	if err := c.store.CreatePending(ctx, token, rec, c.timeout+pendingTTLMargin); err != nil {
-		return reject("rejected", fmt.Errorf("create pending confirmation: %w", err))
-	}
-	if err := c.feishu.SendConfirmCard(ctx, recipient, token, op); err != nil {
-		return reject("rejected", fmt.Errorf("send confirmation card: %w", err))
-	}
-
-	d, err := c.store.Wait(ctx, token, c.timeout)
-	if err != nil {
-		decision := "rejected"
-		if ctx.Err() == nil && strings.Contains(err.Error(), "timeout") {
-			decision = "timeout"
-		}
-		return reject(decision, fmt.Errorf("wait for confirmation: %w", err))
-	}
-
-	ev.Operator = d.Operator
-	ev.DecidedAt = time.Now()
-	if d.Approved {
-		ev.Decision = "approved"
+		ev.Token = d.OperationID()
+		err = d.Confirm(ctx, c.timeout)
 	} else {
-		ev.Decision = "rejected"
+		msg := fmt.Sprintf("火山引擎 %s / %s · %s\n参数 %s\n调用目的（模型自述）%s", op.Product, op.Action, op.Region, paramsSummary(op.Params), op.Purpose)
+		err = confirmclient.RequestApproval(ctx, c.timeout, msg)
 	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return reject("timeout", err)
+	}
+	if errors.Is(err, confirmclient.ErrDeclined) {
+		return reject("rejected", nil)
+	}
+	if err != nil {
+		return reject("rejected", err)
+	}
+	ev.Operator, ev.Decision, ev.DecidedAt = op.Requester, "approved", time.Now()
 	c.auditor.Log(ev)
-	return d.Approved, nil
+	return true, nil
 }

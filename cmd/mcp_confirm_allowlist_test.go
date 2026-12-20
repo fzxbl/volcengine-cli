@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"context"
 	"encoding/json"
 	"reflect"
 	"strings"
@@ -17,46 +16,6 @@ func TestParseConfirmAllowRequesters(t *testing.T) {
 	}
 	if got := parseConfirmAllowRequesters(" , "); got == nil || len(got) != 0 {
 		t.Fatalf("separators only must yield a non-nil empty list, got %#v", got)
-	}
-}
-
-func TestConfirmAllowlistRejectsOutsider(t *testing.T) {
-	st := &fakeConfirmStore{decision: confirmDecision{Approved: true, Operator: "ou_1"}}
-	c, a, sends := newTestConfirmer(t, st, 200)
-	c.allowlist = requesterAllowlist([]string{"ou_2"})
-	ok, err := c.Confirm(context.Background(), testConfirmOp())
-	if ok || err == nil || !strings.Contains(err.Error(), "allowlist") {
-		t.Fatalf("ok=%v err=%v", ok, err)
-	}
-	if *sends != 0 || len(st.created) != 0 {
-		t.Fatalf("outsider must not get a card or pending record: sends=%d created=%d", *sends, len(st.created))
-	}
-	if len(a.events) != 1 || a.events[0].Decision != "rejected" || a.events[0].EnforcedBy != "allowlist" || a.events[0].Requester != "ou_1" {
-		t.Fatalf("bad audit: %+v", a.events)
-	}
-}
-
-func TestConfirmAllowlistEmptyRejectsEveryone(t *testing.T) {
-	c, a, sends := newTestConfirmer(t, &fakeConfirmStore{}, 200)
-	c.allowlist = requesterAllowlist([]string{})
-	if ok, err := c.Confirm(context.Background(), testConfirmOp()); ok || err == nil {
-		t.Fatalf("ok=%v err=%v", ok, err)
-	}
-	if *sends != 0 || a.events[0].EnforcedBy != "allowlist" {
-		t.Fatalf("sends=%d events=%+v", *sends, a.events)
-	}
-}
-
-func TestConfirmAllowlistMemberStillNeedsApproval(t *testing.T) {
-	st := &fakeConfirmStore{decision: confirmDecision{Approved: true, Operator: "ou_1"}}
-	c, a, sends := newTestConfirmer(t, st, 200)
-	c.allowlist = requesterAllowlist([]string{"ou_1"})
-	ok, err := c.Confirm(context.Background(), testConfirmOp())
-	if !ok || err != nil || *sends == 0 {
-		t.Fatalf("ok=%v err=%v sends=%d", ok, err, *sends)
-	}
-	if e := checkEvent(t, a, "approved"); e.EnforcedBy != "" {
-		t.Fatalf("EnforcedBy = %q", e.EnforcedBy)
 	}
 }
 

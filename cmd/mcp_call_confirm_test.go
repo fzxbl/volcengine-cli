@@ -31,7 +31,7 @@ func testConfirmPolicy() *safety.Policy {
 func TestEnforceMCPSafetyStrongConfirmApprovedProceeds(t *testing.T) {
 	f := &fakeMCPConfirmer{approve: true}
 	inv := &volcengineMCPInvoker{confirmer: f}
-	if err := inv.enforceMCPSafety(context.Background(), testConfirmPolicy(), "ecs", "RunInstances", "cn-beijing", map[string]interface{}{"a": 1}, false); err != nil {
+	if err := inv.enforceMCPSafety(context.Background(), testConfirmPolicy(), "ecs", "RunInstances", "cn-beijing", map[string]interface{}{"a": 1}); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if f.calls != 1 || f.last.Product != "ecs" || f.last.Action != "RunInstances" || f.last.Region != "cn-beijing" {
@@ -42,31 +42,20 @@ func TestEnforceMCPSafetyStrongConfirmApprovedProceeds(t *testing.T) {
 func TestEnforceMCPSafetyStrongConfirmRejectedBlocks(t *testing.T) {
 	f := &fakeMCPConfirmer{approve: false}
 	inv := &volcengineMCPInvoker{confirmer: f}
-	if err := inv.enforceMCPSafety(context.Background(), testConfirmPolicy(), "ecs", "RunInstances", "", nil, false); err == nil {
+	if err := inv.enforceMCPSafety(context.Background(), testConfirmPolicy(), "ecs", "RunInstances", "", nil); err == nil {
 		t.Fatal("expected error")
 	}
 	f2 := &fakeMCPConfirmer{err: errors.New("boom")}
 	inv = &volcengineMCPInvoker{confirmer: f2}
-	if err := inv.enforceMCPSafety(context.Background(), testConfirmPolicy(), "ecs", "RunInstances", "", nil, false); err == nil {
+	if err := inv.enforceMCPSafety(context.Background(), testConfirmPolicy(), "ecs", "RunInstances", "", nil); err == nil {
 		t.Fatal("expected error on confirmer failure")
-	}
-}
-
-func TestEnforceMCPSafetyYesDoesNotBypass(t *testing.T) {
-	f := &fakeMCPConfirmer{approve: false}
-	inv := &volcengineMCPInvoker{confirmer: f}
-	if err := inv.enforceMCPSafety(context.Background(), testConfirmPolicy(), "ecs", "RunInstances", "", nil, true); err == nil {
-		t.Fatal("yes=true must not bypass")
-	}
-	if f.calls != 1 {
-		t.Fatalf("confirmer calls = %d, want 1", f.calls)
 	}
 }
 
 func TestEnforceMCPSafetyDenyStillHardDenied(t *testing.T) {
 	f := &fakeMCPConfirmer{approve: true}
 	inv := &volcengineMCPInvoker{confirmer: f}
-	if err := inv.enforceMCPSafety(context.Background(), testConfirmPolicy(), "ecs", "DeleteInstance", "", nil, true); err == nil {
+	if err := inv.enforceMCPSafety(context.Background(), testConfirmPolicy(), "ecs", "DeleteInstance", "", nil); err == nil {
 		t.Fatal("expected deny")
 	}
 	if f.calls != 0 {
@@ -74,12 +63,9 @@ func TestEnforceMCPSafetyDenyStillHardDenied(t *testing.T) {
 	}
 }
 
-func TestEnforceMCPSafetyNoConfirmerKeepsYesBehavior(t *testing.T) {
+func TestEnforceMCPSafetyLocalRequiresSession(t *testing.T) {
 	inv := &volcengineMCPInvoker{}
-	if err := inv.enforceMCPSafety(context.Background(), testConfirmPolicy(), "ecs", "RunInstances", "", nil, true); err != nil {
-		t.Fatalf("yes should still allow without confirmer: %v", err)
-	}
-	if err := inv.enforceMCPSafety(context.Background(), testConfirmPolicy(), "ecs", "RunInstances", "", nil, false); err == nil {
-		t.Fatal("expected confirmation-needed without yes")
+	if err := inv.enforceMCPSafety(context.Background(), testConfirmPolicy(), "ecs", "RunInstances", "", nil); err == nil {
+		t.Fatal("expected missing session to block the call")
 	}
 }

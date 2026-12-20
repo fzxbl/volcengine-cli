@@ -10,51 +10,46 @@ import (
 	"strings"
 
 	"github.com/ThinkInAIXYZ/go-mcp/protocol"
-	"github.com/ThinkInAIXYZ/go-mcp/server"
 	"github.com/fzxbl/mcp-toolify/confirmclient"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/volcengine/volcengine-cli/internal/apisearch"
 	"github.com/volcengine/volcengine-cli/internal/docs"
-	"github.com/volcengine/volcengine-cli/internal/safety"
 )
 
-type mcpToolHandler = server.ToolHandlerFunc
+type mcpToolHandler = func(context.Context, *protocol.CallToolRequest) (*protocol.CallToolResult, error)
 
 type mcpToolRegistrar interface {
 	RegisterTool(*protocol.Tool, mcpToolHandler)
 }
 
 type mcpServerRegistrar struct {
-	server  *server.Server
-	managed *mcp.Server
-	client  *confirmclient.Client
-	allowed map[string]struct{}
+	sdkServer *mcp.Server
+	client    *confirmclient.Client
+	allowed   map[string]struct{}
 }
 
 func (r mcpServerRegistrar) RegisterTool(tool *protocol.Tool, handler mcpToolHandler) {
-	if r.managed == nil {
-		r.server.RegisterTool(tool, r.verifyCall(tool.Name, handler))
-		return
-	}
-	if r.client == nil || !slices.ContainsFunc(r.client.Scopes, func(scope confirmclient.Scope) bool {
+	if r.client != nil && !slices.ContainsFunc(r.client.Scopes, func(scope confirmclient.Scope) bool {
 		return scope.Tool == tool.Name || (scope.Effect == "managed" && scope.Tool == "*")
 	}) {
 		return
 	}
 	schema := tool.RawInputSchema
-	if tool.Name == "call_api" {
-		schema = mcpCallAPIInputSchema("")
-	} else if !managedDiscoveryTool(tool.Name) {
-		return
+	if r.client != nil {
+		if tool.Name == "call_api" {
+			schema = mcpCallAPIInputSchema(true)
+		} else if !managedDiscoveryTool(tool.Name) {
+			return
+		}
 	}
 	// The official SDK owns the stateful transport and elicitation. Reuse
 	// the existing signed-argument verifier and cloud policy unchanged.
 	call := r.verifyCall(tool.Name, handler)
-	r.managed.AddTool(&mcp.Tool{
+	r.sdkServer.AddTool(&mcp.Tool{
 		Name: tool.Name, Title: tool.Annotations.Title, Description: tool.Description,
 		InputSchema: schema,
 		Annotations: &mcp.ToolAnnotations{
-			ReadOnlyHint: tool.Name != "call_api", IdempotentHint: tool.Name != "call_api",
+			ReadOnlyHint: managedDiscoveryTool(tool.Name), IdempotentHint: managedDiscoveryTool(tool.Name),
 			OpenWorldHint: tool.Annotations.OpenWorldHint, DestructiveHint: tool.Annotations.DestructiveHint,
 		},
 	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -85,6 +80,15 @@ func (r mcpServerRegistrar) verifyCall(tool string, next mcpToolHandler) mcpTool
 			return mcpErrorResult(fmt.Errorf("invalid MCP delegation")), nil
 		}
 		if d == nil {
+			if request.Arguments == nil && len(request.RawArguments) > 0 {
+				dec := json.NewDecoder(bytes.NewReader(request.RawArguments))
+				if tool == "call_api" {
+					dec.UseNumber()
+				}
+				if err := dec.Decode(&request.Arguments); err != nil {
+					return mcpErrorResult(err), nil
+				}
+			}
 			return next(ctx, request)
 		}
 		if _, ok := r.allowed[d.IdentityID()]; !ok || !validTrustedID(d.IdentityID()) {
@@ -179,10 +183,10 @@ func validateManagedAPIArguments(d *confirmclient.Delegation, args map[string]an
 }
 
 type mcpAPIInvoker interface {
-	CallAPI(context.Context, string, string, string, map[string]interface{}, bool) (map[string]interface{}, error)
+	CallAPI(context.Context, string, string, string, map[string]interface{}) (map[string]interface{}, error)
 }
 
-func mcpCallAPIInputSchema(approvalDescription string) json.RawMessage {
+func mcpCallAPIInputSchema(managed bool) json.RawMessage {
 	type property struct {
 		Type                 string `json:"type"`
 		Description          string `json:"description,omitempty"`
@@ -200,12 +204,10 @@ func mcpCallAPIInputSchema(approvalDescription string) json.RawMessage {
 			"api":        {Type: "string"},
 			"region":     {Type: "string", Description: "Override the region for this API call.", Pattern: "^[A-Za-z0-9][A-Za-z0-9-]{0,127}$"},
 			"parameters": {Type: "object", AdditionalProperties: true},
-			"yes":        {Type: "boolean", Description: approvalDescription},
 		},
 		Required: []string{"service", "api"},
 	}
-	if approvalDescription == "" {
-		delete(schema.Properties, "yes")
+	if managed {
 		schema.Properties["countAllPages"] = property{Type: "boolean", Description: "Count all matching pages of ecs.DescribeInstances. Optional filters: ProjectName, Status, MaxResults. Returns only TotalCount and Pages."}
 		schema.Required = append(schema.Required, "region")
 	}
@@ -321,7 +323,7 @@ func registerMCPTools(registrar mcpToolRegistrar, support *RootSupport, invoker 
 		return mcpJSONResult(result)
 	})
 
-	callAPITool := protocol.NewToolWithRawSchema("call_api", "Call any supported Volcano Engine API. Cloud IAM permissions and the local safety policy determine whether the call is allowed.", mcpCallAPIInputSchema(safety.MCPApprovalDescription))
+	callAPITool := protocol.NewToolWithRawSchema("call_api", "Call any supported Volcano Engine API. Cloud IAM permissions and the local safety policy determine whether the call is allowed.", mcpCallAPIInputSchema(false))
 	readOnly, destructive, idempotent, openWorld := false, true, false, true
 	callAPITool.Annotations = &protocol.ToolAnnotations{
 		Title:        "调用火山引擎 API 查询或变更资源，受 IAM 和本地策略限制",
@@ -348,10 +350,6 @@ func registerMCPTools(registrar mcpToolRegistrar, support *RootSupport, invoker 
 		if err != nil {
 			return mcpErrorResult(err), nil
 		}
-		yes, err := mcpBoolArgument(request.Arguments, "yes")
-		if err != nil {
-			return mcpErrorResult(err), nil
-		}
 		requester, _ := request.Meta[requesterMetaKey].(string)
 		if identityType != "" && mcpRequestMetadataFromContext(ctx).delegation == nil {
 			recipient, _ := request.Meta["feishu_"+identityType].(string)
@@ -368,7 +366,7 @@ func registerMCPTools(registrar mcpToolRegistrar, support *RootSupport, invoker 
 		if purpose := mcpPurposeFromMeta(request.Meta); purpose != "" {
 			ctx = withMCPPurpose(ctx, purpose)
 		}
-		result, err := invoker.CallAPI(ctx, serviceName, api, region, parameters, yes)
+		result, err := invoker.CallAPI(ctx, serviceName, api, region, parameters)
 		if err != nil {
 			return mcpErrorResult(err), nil
 		}
@@ -436,18 +434,6 @@ func registerMCPTools(registrar mcpToolRegistrar, support *RootSupport, invoker 
 		}
 		return mcpJSONResult(result)
 	})
-}
-
-func mcpBoolArgument(arguments map[string]interface{}, name string) (bool, error) {
-	value, exists := arguments[name]
-	if !exists || value == nil {
-		return false, nil
-	}
-	result, ok := value.(bool)
-	if !ok {
-		return false, fmt.Errorf("%s must be a boolean", name)
-	}
-	return result, nil
 }
 
 func mcpReadOnlyToolAnnotations(title string) *protocol.ToolAnnotations {

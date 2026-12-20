@@ -20,14 +20,13 @@ import (
 )
 
 type mcpDeviceLogin struct {
-	db      *redis.Client
-	prefix  string
-	allowed map[string]struct{}
-	aead    cipher.AEAD
-	console *ConsoleOAuthClient
-	managed *confirmclient.Client
-	feishu  *feishuClient
-	store   *redisPendingStore
+	db           *redis.Client
+	prefix       string
+	allowed      map[string]struct{}
+	aead         cipher.AEAD
+	console      *ConsoleOAuthClient
+	managed      *confirmclient.Client
+	identityType string
 }
 
 // Only the encrypted Redis value contains refresh material. Device codes
@@ -98,14 +97,13 @@ func newMCPDeviceLogin(o mcpCommandOptions, runtime *strongConfirmRuntime) (*mcp
 		prefix += "v1:" + o.FeishuAppID + ":"
 	}
 	return &mcpDeviceLogin{
-		db:      runtime.redis,
-		prefix:  prefix,
-		managed: o.confirmClient,
-		allowed: requesterAllowlist(o.ConfirmAllowRequesters),
-		aead:    aead,
-		console: NewConsoleOAuthClient(nil),
-		feishu:  runtime.feishu,
-		store:   runtime.store,
+		db:           runtime.redis,
+		prefix:       prefix,
+		managed:      o.confirmClient,
+		allowed:      requesterAllowlist(o.ConfirmAllowRequesters),
+		aead:         aead,
+		console:      NewConsoleOAuthClient(nil),
+		identityType: o.FeishuIdentityType,
 	}, nil
 }
 
@@ -147,7 +145,7 @@ func (d *mcpDeviceLogin) resolveGrant(ctx context.Context, id, pinnedLogin strin
 		return nil, errors.New("device login requires an authorized requester from the trusted gateway")
 	}
 	metadata := mcpRequestMetadataFromContext(ctx)
-	recipient, binding := id, id
+	binding := id
 	var identities []string
 	if c := d.managed; c != nil {
 		// Authenticate even a cache hit or an STS refresh. A signed open_id
@@ -160,12 +158,12 @@ func (d *mcpDeviceLogin) resolveGrant(ctx context.Context, id, pinnedLogin strin
 		identities = []string{c.Issuer, c.AgentID, c.Service, signed.TenantKey(), id}
 	} else if metadata.delegation != nil {
 		return nil, errors.New("standalone device login cannot accept a delegation")
-	} else if d.feishu.identityType != "" {
-		recipient = metadata.Recipient
+	} else if d.identityType != "" {
+		recipient := metadata.Recipient
 		if !validTrustedID(recipient) {
 			return nil, errors.New("trusted Feishu recipient required")
 		}
-		identities = []string{id, d.feishu.identityType, recipient}
+		identities = []string{id, d.identityType, recipient}
 	}
 	if identities != nil {
 		data, err := json.Marshal(identities)
@@ -188,7 +186,7 @@ func (d *mcpDeviceLogin) resolveGrant(ctx context.Context, id, pinnedLogin strin
 			if pinnedLogin != "" {
 				return nil, errDeviceExpired
 			}
-			return d.loginAndStore(ctx, id, recipient, key, raw)
+			return d.loginAndStore(ctx, key, raw)
 		}
 		// If STS covers the rest of the session, never refresh near the
 		// hard deadline. Older and STS-only grants also take this path.
@@ -236,13 +234,10 @@ func (d *mcpDeviceLogin) readGrant(ctx context.Context, key string) (string, dev
 	return raw, g, nil
 }
 
-func (d *mcpDeviceLogin) loginAndStore(ctx context.Context, id, recipient, key, raw string) (*deviceGrant, error) {
-	token, err := newConfirmToken()
-	if err != nil {
-		return nil, errDeviceStore
-	}
+func (d *mcpDeviceLogin) loginAndStore(ctx context.Context, key, raw string) (*deviceGrant, error) {
+	token := rand.Text()
 	lease := "busy:" + token
-	const ttl = maxDeviceLoginWait + pendingTTLMargin
+	const ttl = maxDeviceLoginWait + 30*time.Second
 	if raw == "" {
 		ok, err := d.db.SetNX(ctx, key, lease, ttl).Result()
 		if err != nil {
@@ -264,7 +259,7 @@ func (d *mcpDeviceLogin) loginAndStore(ctx context.Context, id, recipient, key, 
 			_ = d.replace(cleanup, key, lease, "", 0)
 		}
 	}()
-	grant, err := d.login(ctx, id, recipient)
+	grant, err := d.login(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -376,7 +371,7 @@ func deviceLoginURL(raw, code string, managed bool) (string, error) {
 	return u.String(), nil
 }
 
-func (d *mcpDeviceLogin) login(parent context.Context, id, recipient string) (*deviceGrant, error) {
+func (d *mcpDeviceLogin) login(parent context.Context) (*deviceGrant, error) {
 	started := time.Now()
 	ctx, cancel := context.WithDeadline(parent, started.Add(maxDeviceLoginWait))
 	defer cancel()
@@ -386,7 +381,7 @@ func (d *mcpDeviceLogin) login(parent context.Context, id, recipient string) (*d
 	}
 	ctx, stop := context.WithDeadline(ctx, started.Add(time.Duration(a.ExpiresIn)*time.Second))
 	defer stop()
-	deadline, _ := ctx.Deadline()
+
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -402,48 +397,17 @@ func (d *mcpDeviceLogin) login(parent context.Context, id, recipient string) (*d
 	next := time.Now().Add(poll.interval)
 	if d.managed != nil {
 		delegation := mcpRequestMetadataFromContext(ctx).delegation
-		if err := delegation.ElicitURL(ctx, link); err != nil {
-			return nil, err
-		}
-		return d.pollDeviceGrant(ctx, a.DeviceCode, poll, next)
+		err = delegation.ElicitURL(ctx, link)
+	} else {
+		err = confirmclient.RequestLogin(ctx, link)
 	}
-
-	token, err := newConfirmToken()
 	if err != nil {
-		return nil, errDeviceStore
+		return nil, err
 	}
-	rec := pendingRecord{DeviceLogin: true, Requester: id, Recipient: recipient, IdentityType: d.feishu.recipientType(), Product: "Console", Action: "DeviceLogin"}
-	if err := d.store.CreatePending(ctx, token, rec, time.Until(deadline)+pendingTTLMargin); err != nil {
-		return nil, errDeviceStore
-	}
-	card := buildDeviceLoginCard(token, d.feishu.ns, link, deadline)
-	deliveryError := errors.New("could not deliver device login via Feishu")
-	decision, err := d.store.waitAfterSubscribe(ctx, token, time.Until(deadline), func() error {
-		if err := d.feishu.sendMessage(ctx, recipient, "interactive", card); err != nil {
-			return deliveryError
-		}
-		return nil
-	})
-	if err != nil {
-		if err == deliveryError {
-			return nil, err
-		}
-		if parent.Err() != nil {
-			return nil, parent.Err()
-		}
-		if !time.Now().Before(deadline) {
-			return nil, errors.New("device login timed out; API call blocked")
-		}
-		return nil, errDeviceStore
-	}
-	if !decision.Approved || decision.Operator != recipient {
-		return nil, errors.New("device login rejected; API call blocked")
-	}
-
 	return d.pollDeviceGrant(ctx, a.DeviceCode, poll, next)
 }
 
-// A card click alone never grants access. Respect the OAuth polling interval
+// Accepting a URL alone never grants access. Respect the OAuth polling interval
 // even when the user clicks before completing the browser flow.
 func (d *mcpDeviceLogin) pollDeviceGrant(ctx context.Context, code string, poll deviceCodePollControl, next time.Time) (*deviceGrant, error) {
 	for {

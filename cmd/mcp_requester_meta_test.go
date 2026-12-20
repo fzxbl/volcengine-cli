@@ -14,7 +14,7 @@ type ctxCapturingInvoker struct {
 	requester chan string
 }
 
-func (i ctxCapturingInvoker) CallAPI(ctx context.Context, _, _, _ string, _ map[string]interface{}, _ bool) (map[string]interface{}, error) {
+func (i ctxCapturingInvoker) CallAPI(ctx context.Context, _, _, _ string, _ map[string]interface{}) (map[string]interface{}, error) {
 	i.requester <- mcpRequestMetadataFromContext(ctx).Requester
 	return map[string]interface{}{}, nil
 }

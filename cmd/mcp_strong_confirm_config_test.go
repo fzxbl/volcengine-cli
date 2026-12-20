@@ -2,20 +2,20 @@ package cmd
 
 import (
 	"encoding/json"
-	"github.com/spf13/pflag"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/spf13/pflag"
 )
 
 func fullStrongConfirmOptions() mcpCommandOptions {
 	return mcpCommandOptions{
-		Transport:            mcpTransportStreamableHTTP,
-		StaticToken:          "tok",
-		FeishuAppID:          "app",
-		FeishuAppSecret:      "secret",
-		FeishuCardEncryptKey: "key",
-		RedisAddr:            "127.0.0.1:6379",
+		Transport:      mcpTransportStreamableHTTP,
+		StaticToken:    "tok",
+		FeishuAppID:    "app",
+		ConfirmTimeout: time.Minute,
+		RedisAddr:      "127.0.0.1:6379",
 	}
 }
 
@@ -28,8 +28,8 @@ func TestStrongConfirmEnabled(t *testing.T) {
 	}
 	partial := fullStrongConfirmOptions()
 	partial.RedisAddr = ""
-	if strongConfirmEnabled(partial) {
-		t.Fatal("missing redis must not enable strong confirm")
+	if !strongConfirmEnabled(partial) {
+		t.Fatal("approval must work without Redis")
 	}
 }
 
@@ -42,9 +42,8 @@ func TestValidateStrongConfirmOptions(t *testing.T) {
 		{"all configured", func(o *mcpCommandOptions) {}, ""},
 		{"sse allowed", func(o *mcpCommandOptions) { o.Transport = mcpTransportSSE }, ""},
 		{"nothing configured", func(o *mcpCommandOptions) { *o = mcpCommandOptions{Transport: mcpTransportStdio} }, ""},
-		{"feishu without redis", func(o *mcpCommandOptions) { o.RedisAddr = "" }, "redis"},
-		{"missing feishu secret", func(o *mcpCommandOptions) { o.FeishuAppSecret = "" }, "feishu-app-secret"},
-		{"missing card key", func(o *mcpCommandOptions) { o.FeishuCardEncryptKey = "" }, "encrypt"},
+		{"login without redis", func(o *mcpCommandOptions) { o.UserDeviceLogin = true; o.RedisAddr = "" }, "redis"},
+		{"invalid timeout", func(o *mcpCommandOptions) { o.ConfirmTimeout = 0 }, "timeout"},
 		{"stdio", func(o *mcpCommandOptions) { o.Transport = mcpTransportStdio }, "stdio"},
 		{"oauth conflict", func(o *mcpCommandOptions) { o.OAuth = true }, "oauth"},
 		{"missing token", func(o *mcpCommandOptions) { o.StaticToken = "" }, "token"},
@@ -203,7 +202,7 @@ func TestStrongConfirmConfigIgnoresSecrets(t *testing.T) {
 	if o.RequesterMetaKey != "k" {
 		t.Fatalf("non-secret key should apply: %+v", o)
 	}
-	if o.StaticToken != "" || o.FeishuAppSecret != "" || o.FeishuCardEncryptKey != "" || o.RedisPassword != "" {
+	if o.StaticToken != "" || o.RedisPassword != "" {
 		t.Fatalf("secrets must not come from config: %+v", o)
 	}
 }

@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/fzxbl/mcp-toolify/confirmclient"
 	"github.com/volcengine/volcengine-cli/internal/pyruntime"
 	"github.com/volcengine/volcengine-cli/internal/safety"
 	"github.com/volcengine/volcengine-cli/internal/scriptrun"
@@ -48,6 +50,7 @@ type scriptAPIInvoker struct {
 	binding  scriptRunBinding
 	// approved is set when the user approved the whole script.
 	approved bool
+	confirm  func(scriptrun.Call) error
 }
 
 func newScriptAPIInvoker(base *volcengineMCPInvoker, metadata mcpRequestMetadata, approved bool) (*scriptAPIInvoker, error) {
@@ -88,7 +91,7 @@ func (s *scriptAPIInvoker) Invoke(ctx context.Context, call scriptrun.Call) (map
 	if err := rejectDeprecatedServiceCall(call.Service, rootSupport.GetVersion(call.Service)); err != nil {
 		return nil, rejected(scriptErrorRetiredAPI, err.Error())
 	}
-	if callErr := checkScriptSafetyPolicy(call.Service, call.API, s.approved); callErr != nil {
+	if callErr := s.checkSafety(call); callErr != nil {
 		return nil, callErr
 	}
 	client, err := s.base.resolveClient(region, s.metadata)
@@ -124,13 +127,19 @@ func (s *scriptAPIInvoker) Invoke(ctx context.Context, call scriptrun.Call) (map
 	return *output, nil
 }
 
-// checkScriptSafetyPolicy applies the safety policy to one script request.
-// A script is approved as a whole: without approval the first call that a
-// confirm rule protects is not sent and stops the run, so the user approves
-// the script and it runs again with approved set, which lets every confirm
-// call through. Performing the protected calls one by one instead could
-// repeat operations the script already did. Deny rules always reject, and
-// VOLCENGINE_SAFETY_SKIP_CONFIRM is deliberately not honored.
+func (s *scriptAPIInvoker) checkSafety(call scriptrun.Call) *scriptrun.CallError {
+	failure := checkScriptSafetyPolicy(call.Service, call.API, s.approved)
+	if failure == nil || failure.Code != scriptErrorSafetyConfirmation || s.confirm == nil {
+		return failure
+	}
+	if err := s.confirm(call); err != nil {
+		failure.Message = "MCP script confirmation failed: " + err.Error()
+		return failure
+	}
+	// Re-read the policy in case a deny was added while the user was deciding.
+	return checkScriptSafetyPolicy(call.Service, call.API, true)
+}
+
 func checkScriptSafetyPolicy(service, action string, approved bool) *scriptrun.CallError {
 	_, policy, err := loadEffectiveSafetyPolicy()
 	if err != nil {
@@ -168,6 +177,7 @@ type mcpScriptRunner interface {
 }
 
 type localScriptRunner struct {
+	viaMCP  bool
 	invoker *volcengineMCPInvoker
 	// interpreter is selected once, when the MCP server starts or before a
 	// CLI run, and reused for every run without repeating discovery.
@@ -183,9 +193,25 @@ func (r *localScriptRunner) RunScript(ctx context.Context, request scriptrun.Req
 	if info, err := os.Stat(r.interpreter.Path); err != nil || info.IsDir() {
 		return nil, fmt.Errorf(tr("the selected Python interpreter %s is no longer available; restart the MCP server or rerun the command to select an interpreter again"), r.interpreter.Path)
 	}
-	invoker, err := newScriptAPIInvoker(r.invoker, mcpRequestMetadataFromContext(ctx), request.Approved)
+	invoker, err := newScriptAPIInvoker(r.invoker, mcpRequestMetadataFromContext(ctx), request.Approved && !r.viaMCP)
 	if err != nil {
 		return nil, err
+	}
+	if r.viaMCP {
+		// Concurrent calls in the same run share one decision. Never retry the script.
+		var once sync.Once
+		var decision error
+		invoker.confirm = func(call scriptrun.Call) error {
+			once.Do(func() {
+				region := call.Region
+				if region == "" {
+					region = invoker.binding.Region
+				}
+				message := fmt.Sprintf("火山引擎 run_script · %s\n首个需确认的调用 %s / %s\n参数 %s\n请核对脚本及参数。是否批准本次脚本运行中所有需确认的 API 调用？", region, call.Service, call.API, paramsSummary(call.Parameters))
+				decision = confirmclient.RequestApproval(ctx, defaultMCPConfirmTimeout, message)
+			})
+			return decision
+		}
 	}
 	executor := &scriptrun.LocalExecutor{Python: r.interpreter.Path}
 	result, err := executor.Execute(ctx, request, invoker)

@@ -26,8 +26,8 @@ func TestMCPInvokerSafetyPolicyRequiresExplicitApproval(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newVolcengineMCPInvoker() error = %v", err)
 	}
-	_, err = invoker.CallAPI(context.Background(), "sts", "GetCallerIdentity", "", map[string]interface{}{}, false)
-	if err == nil || !strings.Contains(err.Error(), "yes=true") {
+	_, err = invoker.CallAPI(context.Background(), "sts", "GetCallerIdentity", "", map[string]interface{}{})
+	if err == nil || !strings.Contains(err.Error(), "MCP") {
 		t.Fatalf("unapproved MCP call error = %v", err)
 	}
 }
@@ -46,7 +46,7 @@ func TestMCPInvokerSafetyPolicyDenyCannotBeApproved(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newVolcengineMCPInvoker() error = %v", err)
 	}
-	_, err = invoker.CallAPI(context.Background(), "sts", "GetCallerIdentity", "", map[string]interface{}{}, true)
+	_, err = invoker.CallAPI(context.Background(), "sts", "GetCallerIdentity", "", map[string]interface{}{})
 	if err == nil || !strings.Contains(err.Error(), "blocked by safety policy") {
 		t.Fatalf("approved denied MCP call error = %v", err)
 	}
@@ -124,7 +124,7 @@ func TestMCPInvokerFallsBackToHeaderCredentials(t *testing.T) {
 		},
 	}
 	ctx := context.WithValue(context.Background(), mcpRequestMetadataContextKey{}, metadata)
-	if _, err := invoker.CallAPI(ctx, "sts", "GetCallerIdentity", "ap-southeast-1", map[string]interface{}{}, false); err != nil {
+	if _, err := invoker.CallAPI(ctx, "sts", "GetCallerIdentity", "ap-southeast-1", map[string]interface{}{}); err != nil {
 		t.Fatalf("CallAPI() error = %v", err)
 	}
 
@@ -218,7 +218,7 @@ func TestMCPInvokerUsesDefaultChainBeforeHeaderCredentials(t *testing.T) {
 	}
 	metadata := mcpRequestMetadata{Credentials: &mcpCredentials{AccessKeyID: "header-ak", SecretAccessKey: "header-sk"}}
 	ctx := context.WithValue(context.Background(), mcpRequestMetadataContextKey{}, metadata)
-	if _, err := invoker.CallAPI(ctx, "sts", "GetCallerIdentity", "", map[string]interface{}{}, false); err != nil {
+	if _, err := invoker.CallAPI(ctx, "sts", "GetCallerIdentity", "", map[string]interface{}{}); err != nil {
 		t.Fatalf("CallAPI() error = %v", err)
 	}
 

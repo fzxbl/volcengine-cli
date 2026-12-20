@@ -2,7 +2,6 @@ package cmd
 
 import (
 	"fmt"
-	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -63,9 +62,7 @@ func managedDiscoveryTool(name string) bool {
 }
 
 func strongConfirmEnabled(o mcpCommandOptions) bool {
-	return o.confirmClient != nil || o.StaticToken != "" &&
-		o.FeishuAppID != "" && o.FeishuAppSecret != "" && o.FeishuCardEncryptKey != "" &&
-		o.RedisAddr != ""
+	return o.confirmClient != nil || o.StaticToken != ""
 }
 
 // validateStrongConfirmOptions returns nil when strong confirmation is entirely
@@ -122,29 +119,17 @@ func validateStrongConfirmOptions(o mcpCommandOptions) error {
 		}
 		return nil
 	}
-	anyConfigured := o.StaticToken != "" || o.FeishuAppID != "" || o.FeishuAppSecret != "" ||
-		o.FeishuCardEncryptKey != "" || o.RedisAddr != ""
-	if !anyConfigured {
+	if o.StaticToken == "" {
+		if o.UserDeviceLogin || o.FeishuAppID != "" || o.RedisAddr != "" || o.ConfirmAllowRequesters != nil {
+			return fmt.Errorf("strong confirmation requires mcp-token (static token)")
+		}
 		return nil
 	}
-	var missing []string
-	if o.FeishuAppID == "" {
-		missing = append(missing, "feishu-app-id")
+	if o.ConfirmTimeout <= 0 {
+		return fmt.Errorf("positive confirm-timeout required")
 	}
-	if o.FeishuAppSecret == "" {
-		missing = append(missing, "feishu-app-secret")
-	}
-	if o.FeishuCardEncryptKey == "" {
-		missing = append(missing, "feishu-card-encrypt-key")
-	}
-	if o.RedisAddr == "" {
-		missing = append(missing, "redis-addr (redis)")
-	}
-	if o.StaticToken == "" {
-		missing = append(missing, "mcp-token (static token)")
-	}
-	if len(missing) > 0 {
-		return fmt.Errorf("strong confirmation is partially configured; missing: %s", strings.Join(missing, ", "))
+	if o.UserDeviceLogin && o.RedisAddr == "" {
+		return fmt.Errorf("device login requires redis-addr")
 	}
 	if o.Transport != mcpTransportStreamableHTTP && o.Transport != mcpTransportSSE {
 		return fmt.Errorf("strong confirmation requires the %s or %s transport, not %s", mcpTransportStreamableHTTP, mcpTransportSSE, o.Transport)
@@ -172,9 +157,6 @@ func applyStrongConfirmEnvironment(flags *pflag.FlagSet, options *mcpCommandOpti
 	}{
 		{"mcp-token", "VOLCENGINE_MCP_TOKEN", &options.StaticToken},
 		{"feishu-app-id", "VOLCENGINE_MCP_FEISHU_APP_ID", &options.FeishuAppID},
-		{"feishu-app-secret", "VOLCENGINE_MCP_FEISHU_APP_SECRET", &options.FeishuAppSecret},
-		{"feishu-card-encrypt-key", "VOLCENGINE_MCP_FEISHU_CARD_ENCRYPT_KEY", &options.FeishuCardEncryptKey},
-		{"feishu-callback-ns", "VOLCENGINE_MCP_FEISHU_CALLBACK_NS", &options.FeishuCallbackNs},
 		{"requester-header", "VOLCENGINE_MCP_REQUESTER_HEADER", &options.RequesterHeader},
 		{"requester-meta-key", "VOLCENGINE_MCP_REQUESTER_META_KEY", &options.RequesterMetaKey},
 		{"redis-addr", "VOLCENGINE_MCP_REDIS_ADDR", &options.RedisAddr},
@@ -237,7 +219,6 @@ func applyStrongConfirmConfig(flags *pflag.FlagSet, options *mcpCommandOptions, 
 		{"redis-key-prefix", "VOLCENGINE_MCP_REDIS_KEY_PREFIX", m.RedisKeyPrefix, &options.RedisKeyPrefix},
 		{"redis-username", "VOLCENGINE_MCP_REDIS_USERNAME", m.RedisUsername, &options.RedisUsername},
 		{"feishu-app-id", "VOLCENGINE_MCP_FEISHU_APP_ID", m.FeishuAppID, &options.FeishuAppID},
-		{"feishu-callback-ns", "VOLCENGINE_MCP_FEISHU_CALLBACK_NS", m.FeishuCallbackNs, &options.FeishuCallbackNs},
 	} {
 		if value := strings.TrimSpace(setting.value); value != "" && unset(setting.flag, setting.environment) {
 			*setting.target = value
@@ -265,9 +246,6 @@ func applyStrongConfirmConfig(flags *pflag.FlagSet, options *mcpCommandOptions, 
 // enabled.
 type strongConfirmRuntime struct {
 	confirmer mcpConfirmer
-	store     *redisPendingStore
-	feishu    *feishuClient
-	callback  http.Handler
 	redis     *redis.Client
 }
 
@@ -277,8 +255,6 @@ func (r *strongConfirmRuntime) close() {
 	}
 }
 
-// Only standalone instances deliver cards and serve Feishu callbacks.
-// Managed instances use Redis solely for encrypted device grants.
 func newStrongConfirmRuntime(o mcpCommandOptions) (*strongConfirmRuntime, error) {
 	if err := validateStrongConfirmOptions(o); err != nil {
 		return nil, err
@@ -292,25 +268,10 @@ func newStrongConfirmRuntime(o mcpCommandOptions) (*strongConfirmRuntime, error)
 	if allowlist != nil && len(allowlist) == 0 {
 		fmt.Fprintln(os.Stderr, "WARNING: strong confirmation requester allowlist is empty; every call that needs confirmation will be rejected")
 	}
-	confirmer := &feishuConfirmer{auditor: auditor, timeout: o.ConfirmTimeout, replica: replica, allowlist: allowlist, managed: o.confirmClient != nil}
-	if confirmer.managed && !o.UserDeviceLogin {
+	confirmer := &elicitationConfirmer{auditor: auditor, timeout: o.ConfirmTimeout, replica: replica, allowlist: allowlist, managed: o.confirmClient != nil}
+	if !o.UserDeviceLogin {
 		return &strongConfirmRuntime{confirmer: confirmer}, nil
 	}
 	client := redis.NewClient(&redis.Options{Addr: o.RedisAddr, Username: o.RedisUsername, Password: o.RedisPassword, DB: o.RedisDB})
-	if confirmer.managed {
-		return &strongConfirmRuntime{confirmer: confirmer, redis: client}, nil
-	}
-	prefix := o.RedisKeyPrefix
-	if prefix != "" && !strings.HasSuffix(prefix, ":") {
-		prefix += ":"
-	}
-	store := newRedisPendingStore(client, prefix)
-	feishu := newFeishuClient(o.FeishuAppID, o.FeishuAppSecret, o.FeishuCallbackNs)
-	feishu.identityType = o.FeishuIdentityType
-	confirmer.store, confirmer.feishu = store, feishu
-	return &strongConfirmRuntime{
-		store: store, feishu: feishu, confirmer: confirmer,
-		callback: newFeishuCallbackHandler(store, o.FeishuCardEncryptKey, auditor),
-		redis:    client,
-	}, nil
+	return &strongConfirmRuntime{confirmer: confirmer, redis: client}, nil
 }

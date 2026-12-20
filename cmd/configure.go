@@ -60,7 +60,7 @@ type Configure struct {
 
 // MCPConfig holds non-secret `ve mcp` strong-confirm options. Precedence is
 // flag > env var > this section > built-in default.
-// Secrets (static token, feishu app secret, feishu card encrypt key, redis
+// Secrets (static token, redis
 // password) must NEVER be added here: they are read from flags/env only.
 type MCPConfig struct {
 	RequesterMetaKey string `json:"requesterMetaKey,omitempty"`
@@ -71,7 +71,6 @@ type MCPConfig struct {
 	RedisUsername    string `json:"redisUsername,omitempty"`
 	ConfirmTimeout   string `json:"confirmTimeout,omitempty"` // Go duration string, e.g. "300s"
 	FeishuAppID      string `json:"feishuAppID,omitempty"`
-	FeishuCallbackNs string `json:"feishuCallbackNs,omitempty"`
 	// ConfirmAllowRequesters is the strong-confirm requester allowlist.
 	// Omitted means no allowlist; an empty array rejects every requester.
 	// A pointer keeps an explicit [] from being dropped on save.

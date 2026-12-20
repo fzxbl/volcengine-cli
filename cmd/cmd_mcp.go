@@ -15,10 +15,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/ThinkInAIXYZ/go-mcp/pkg"
-	"github.com/ThinkInAIXYZ/go-mcp/protocol"
-	"github.com/ThinkInAIXYZ/go-mcp/server"
-	"github.com/ThinkInAIXYZ/go-mcp/transport"
 	"github.com/fzxbl/mcp-toolify/confirmclient"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/spf13/cobra"
@@ -56,22 +52,19 @@ type mcpCommandOptions struct {
 	ScriptPython    string
 
 	// A managed instance requires a signed delegation for each tool call.
-	confirmClient        *confirmclient.Client
-	UserDeviceLogin      bool
-	StaticToken          string
-	FeishuAppID          string
-	FeishuAppSecret      string
-	FeishuCardEncryptKey string
-	FeishuCallbackNs     string
-	RequesterHeader      string
-	RequesterMetaKey     string
-	FeishuIdentityType   string
-	RedisAddr            string
-	RedisPassword        string
-	RedisDB              int
-	RedisKeyPrefix       string
-	RedisUsername        string
-	ConfirmTimeout       time.Duration
+	confirmClient      *confirmclient.Client
+	UserDeviceLogin    bool
+	StaticToken        string
+	FeishuAppID        string
+	RequesterHeader    string
+	RequesterMetaKey   string
+	FeishuIdentityType string
+	RedisAddr          string
+	RedisPassword      string
+	RedisDB            int
+	RedisKeyPrefix     string
+	RedisUsername      string
+	ConfirmTimeout     time.Duration
 	// ConfirmAllowRequesters is the requester allowlist for strong
 	// confirmation. nil means no allowlist; a non-nil empty slice rejects
 	// every call that would need a confirmation card.
@@ -214,21 +207,18 @@ func newMCPCommand() *cobra.Command {
 	command.Flags().StringSliceVar(&options.OAuthScopes, "oauth-scopes", nil, tr("Required OAuth scopes"))
 	command.Flags().BoolVar(&options.EnableRunScript, "enable-run-script", false, tr("Enable run_script: trusted local Python execution with your OS privileges (stdio only, not a sandbox)"))
 	command.Flags().StringVar(&options.ScriptPython, "script-python", "", tr("Absolute path of the CPython 3.9+ interpreter for run_script"))
-	command.Flags().BoolVar(&options.UserDeviceLogin, "user-device-login", false, "Require per-requester Console device login via a trusted gateway and Redis (entry app in managed mode, local Feishu app in standalone mode)")
+	command.Flags().BoolVar(&options.UserDeviceLogin, "user-device-login", false, "Require per-requester Console device login via a trusted gateway and Redis")
 	command.Flags().StringVar(&options.StaticToken, "mcp-token", "", tr("Static Bearer token clients must present (strong confirmation)"))
-	command.Flags().StringVar(&options.FeishuAppID, "feishu-app-id", "", tr("Feishu app ID for strong confirmation"))
-	command.Flags().StringVar(&options.FeishuAppSecret, "feishu-app-secret", "", tr("Feishu app secret for strong confirmation (prefer VOLCENGINE_MCP_FEISHU_APP_SECRET)"))
-	command.Flags().StringVar(&options.FeishuCallbackNs, "feishu-callback-ns", "", tr("Namespace tag written to confirm card value, for routing by an upstream single callback URL"))
-	command.Flags().StringVar(&options.FeishuCardEncryptKey, "feishu-card-encrypt-key", "", tr("Feishu card callback encrypt key (prefer VOLCENGINE_MCP_FEISHU_CARD_ENCRYPT_KEY)"))
+	command.Flags().StringVar(&options.FeishuAppID, "feishu-app-id", "", tr("App namespace for cached device grants"))
 	command.Flags().StringVar(&options.RequesterHeader, "requester-header", defaultMCPRequesterHeader, tr("HTTP header carrying the requester identity"))
 	command.Flags().StringVar(&options.RequesterMetaKey, "requester-meta-key", defaultMCPRequesterMetaKey, tr("tools/call _meta key carrying the requester identity (takes precedence over the header)"))
-	command.Flags().StringVar(&options.RedisAddr, "redis-addr", "", tr("Redis address for strong confirmation state"))
+	command.Flags().StringVar(&options.RedisAddr, "redis-addr", "", tr("Redis address for cached device grants"))
 	command.Flags().StringVar(&options.RedisPassword, "redis-password", "", tr("Redis password (prefer VOLCENGINE_MCP_REDIS_PASSWORD)"))
 	command.Flags().IntVar(&options.RedisDB, "redis-db", 0, tr("Redis database number"))
 	command.Flags().StringVar(&options.RedisKeyPrefix, "redis-key-prefix", "", tr("Redis key prefix"))
-	command.Flags().StringVar(&options.RedisUsername, "redis-username", "", tr("Redis username (ACL account) for strong confirmation state"))
+	command.Flags().StringVar(&options.RedisUsername, "redis-username", "", tr("Redis username (ACL account) for cached device grants"))
 	command.Flags().DurationVar(&options.ConfirmTimeout, "confirm-timeout", defaultMCPConfirmTimeout, tr("How long to wait for a confirmation"))
-	command.Flags().StringVar(&options.confirmAllowRequestersFlag, "confirm-allow-requesters", "", tr("Requester IDs allowed to get a confirmation card (comma-separated; empty rejects all)"))
+	command.Flags().StringVar(&options.confirmAllowRequestersFlag, "confirm-allow-requesters", "", tr("Requester IDs allowed to request confirmation (comma-separated; empty rejects all)"))
 	command.SetUsageTemplate(mcpUsageTemplate())
 	return command
 }
@@ -248,9 +238,7 @@ type mcpToolDependencies struct {
 	confirmClient *confirmclient.Client
 	search        mcpAPISearchModule
 	scriptRunner  mcpScriptRunner
-	// feishuCallback serves the Feishu card callback when strong
-	// confirmation is enabled.
-	feishuCallback http.Handler
+
 	// requesterMetaKey is the tools/call _meta key holding the requester.
 	requesterMetaKey   string
 	feishuIdentityType string
@@ -273,7 +261,7 @@ func runMCP(parent context.Context, options mcpCommandOptions) error {
 		return err
 	}
 	if options.UserDeviceLogin && strong == nil {
-		return errors.New("--user-device-login requires strong confirmation (static gateway token, Feishu and Redis)")
+		return errors.New("--user-device-login requires strong confirmation (static gateway token and Redis)")
 	}
 	if strong != nil {
 		defer strong.close()
@@ -284,7 +272,6 @@ func runMCP(parent context.Context, options mcpCommandOptions) error {
 			}
 		}
 		invoker.confirmer = strong.confirmer
-		dependencies.feishuCallback = strong.callback
 	}
 	if options.Transport == mcpTransportStdio {
 		return runMCPStdio(invoker, dependencies)
@@ -340,23 +327,32 @@ func newMCPToolDependencies(ctx context.Context, options mcpCommandOptions, invo
 	if err != nil {
 		return mcpToolDependencies{}, err
 	}
-	dependencies.scriptRunner = &localScriptRunner{invoker: invoker, interpreter: interpreter}
+	dependencies.scriptRunner = &localScriptRunner{viaMCP: true, invoker: invoker, interpreter: interpreter}
 	return dependencies, nil
 }
 
-func runMCPStdio(invoker mcpAPIInvoker, dependencies mcpToolDependencies) error {
-	serverTransport := transport.NewStdioServerTransport(transport.WithStdioServerOptionLogger(quietMCPLogger{}))
-	mcpServer, err := newMCPServer(serverTransport, invoker, dependencies)
-	if err != nil {
-		return err
+func newMCPServer(invoker mcpAPIInvoker, deps mcpToolDependencies) *mcp.Server {
+	// Server-initiated form and URL elicitation require a session.
+	opts := &mcp.ServerOptions{GetSessionID: confirmclient.SessionID, SupportedProtocolVersions: []string{"2025-11-25"}}
+	if deps.confirmClient == nil {
+		// Older clients can still discover tools and perform allowed reads.
+		opts.SupportedProtocolVersions = append(opts.SupportedProtocolVersions, "2025-06-18", "2025-03-26", "2024-11-05")
 	}
-	return mcpServer.Run()
+	s := mcp.NewServer(&mcp.Implementation{Name: "volcengine-cli", Version: clientVersion}, opts)
+	registrar := mcpServerRegistrar{sdkServer: s, client: deps.confirmClient, allowed: deps.allowed}
+	registerMCPTools(registrar, rootSupport, invoker, docs.New(docsUserAgent(os.LookupEnv)), deps.search, deps.scriptRunner, deps.requesterMetaKey, deps.feishuIdentityType)
+	return s
+}
+
+func runMCPStdio(invoker mcpAPIInvoker, dependencies mcpToolDependencies) error {
+	if dependencies.confirmClient != nil {
+		return errors.New("managed confirmation requires streamable-http")
+	}
+	return newMCPServer(invoker, dependencies).Run(context.Background(), &mcp.StdioTransport{})
 }
 
 func runMCPHTTP(ctx context.Context, listener net.Listener, baseURL string, options mcpCommandOptions, invoker mcpAPIInvoker, dependencies mcpToolDependencies) error {
 	mux := http.NewServeMux()
-	var serverTransport transport.ServerTransport
-	var managed *mcp.Server
 	endpoint := ""
 	base, err := url.Parse(baseURL)
 	if err != nil {
@@ -364,50 +360,23 @@ func runMCPHTTP(ctx context.Context, listener net.Listener, baseURL string, opti
 	}
 	basePath := base.Path
 
+	sdkServer := newMCPServer(invoker, dependencies)
+	getServer := func(*http.Request) *mcp.Server { return sdkServer }
 	switch options.Transport {
 	case mcpTransportSSE:
 		endpoint = "/sse"
-		endpointRoute := joinMCPRoute(basePath, endpoint)
-		messageRoute := joinMCPRoute(basePath, "/message")
-		messageEndpoint := joinMCPURL(baseURL, "/message")
-		createdTransport, handler, err := transport.NewSSEServerTransportAndHandler(messageEndpoint, transport.WithSSEServerTransportAndHandlerOptionLogger(quietMCPLogger{}))
-		if err != nil {
-			return err
-		}
-		serverTransport = createdTransport
-		mux.Handle(endpointRoute, handler.HandleSSE())
-		mux.Handle(messageRoute, handler.HandleMessage())
+		mux.Handle(joinMCPRoute(basePath, endpoint), mcp.NewSSEHandler(getServer, nil))
 	case mcpTransportStreamableHTTP:
 		endpoint = "/mcp"
-		endpointRoute := joinMCPRoute(basePath, endpoint)
+		var handler http.Handler
 		if options.confirmClient != nil {
-			// 2025-11-25 supports server-initiated URL and form elicitation.
-			managed = mcp.NewServer(&mcp.Implementation{Name: "volcengine-cli", Version: clientVersion},
-				&mcp.ServerOptions{SupportedProtocolVersions: []string{"2025-11-25"}})
-			registrar := mcpServerRegistrar{managed: managed, client: options.confirmClient, allowed: dependencies.allowed}
-			registerMCPTools(registrar, rootSupport, invoker, docs.New(docsUserAgent(os.LookupEnv)), dependencies.search, nil, dependencies.requesterMetaKey, dependencies.feishuIdentityType)
-			mux.Handle(endpointRoute, confirmclient.ManagedHTTP(managed, options.StaticToken))
-			break
+			handler = confirmclient.ManagedHTTP(sdkServer, options.StaticToken)
+		} else {
+			handler = mcp.NewStreamableHTTPHandler(getServer, &mcp.StreamableHTTPOptions{SessionTimeout: 5 * time.Minute})
 		}
-		createdTransport, handler, err := transport.NewStreamableHTTPServerTransportAndHandler(
-			transport.WithStreamableHTTPServerTransportAndHandlerOptionLogger(quietMCPLogger{}),
-			transport.WithStreamableHTTPServerTransportAndHandlerOptionStateMode(transport.Stateless),
-		)
-		if err != nil {
-			return err
-		}
-		serverTransport = createdTransport
-		mux.Handle(endpointRoute, handler.HandleMCP())
+		mux.Handle(joinMCPRoute(basePath, endpoint), confirmclient.RouteSessions(handler))
 	default:
 		return fmt.Errorf("HTTP server cannot use transport %q", options.Transport)
-	}
-
-	var mcpServer *server.Server
-	if serverTransport != nil {
-		mcpServer, err = newMCPServer(serverTransport, invoker, dependencies)
-		if err != nil {
-			return err
-		}
 	}
 
 	resource := joinMCPURL(baseURL, endpoint)
@@ -449,7 +418,7 @@ func runMCPHTTP(ctx context.Context, listener net.Listener, baseURL string, opti
 		}))
 	}
 
-	securedMux := newMCPSecuredMux(mux, baseURL, basePath, endpoint, options, oauthMiddleware, oauthProxy, metadataPath, dependencies.feishuCallback)
+	securedMux := newMCPSecuredMux(mux, baseURL, basePath, endpoint, options, oauthMiddleware, oauthProxy, metadataPath)
 
 	httpServer := &http.Server{
 		Handler:           securedMux,
@@ -458,11 +427,6 @@ func runMCPHTTP(ctx context.Context, listener net.Listener, baseURL string, opti
 		ReadTimeout:       30 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 		MaxHeaderBytes:    64 * 1024,
-	}
-	var transportErr chan error
-	if mcpServer != nil {
-		transportErr = make(chan error, 1)
-		go func() { transportErr <- mcpServer.Run() }()
 	}
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- httpServer.Serve(listener) }()
@@ -475,22 +439,14 @@ func runMCPHTTP(ctx context.Context, listener net.Listener, baseURL string, opti
 		if err != nil && err != http.ErrServerClosed {
 			result = err
 		}
-	case err := <-transportErr:
-		if err != nil {
-			result = err
-		}
 	}
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	httpShutdownErr := make(chan error, 1)
 	go func() { httpShutdownErr <- httpServer.Shutdown(shutdownCtx) }()
-	if managed != nil {
-		for session := range managed.Sessions() {
-			session.Close()
-		}
-	} else if err := mcpServer.Shutdown(shutdownCtx); result == nil && err != nil {
-		result = err
+	for session := range sdkServer.Sessions() {
+		session.Close()
 	}
 	if err := <-httpShutdownErr; result == nil && err != nil {
 		result = err
@@ -499,11 +455,8 @@ func runMCPHTTP(ctx context.Context, listener net.Listener, baseURL string, opti
 }
 
 // newMCPSecuredMux wraps the MCP routes with request metadata, authentication
-// and HTTP security middleware. With strong confirmation enabled the routes
-// require the static bearer token (instead of OAuth) and feishuCallback is
-// registered unauthenticated: Feishu does not hold the token and the handler
-// verifies the Feishu signature itself.
-func newMCPSecuredMux(mux *http.ServeMux, baseURL, basePath, endpoint string, options mcpCommandOptions, oauthMiddleware func(http.Handler) http.Handler, oauthProxy *mcpOAuthProxy, metadataPath string, feishuCallback http.Handler) http.Handler {
+// and HTTP security middleware.
+func newMCPSecuredMux(mux *http.ServeMux, baseURL, basePath, endpoint string, options mcpCommandOptions, oauthMiddleware func(http.Handler) http.Handler, oauthProxy *mcpOAuthProxy, metadataPath string) http.Handler {
 	requesterHeader := strings.TrimSpace(options.RequesterHeader)
 	if requesterHeader == "" {
 		requesterHeader = defaultMCPRequesterHeader
@@ -549,9 +502,6 @@ func newMCPSecuredMux(mux *http.ServeMux, baseURL, basePath, endpoint string, op
 	if oauthProxy != nil {
 		oauthProxy.register(securedMux, basePath)
 	}
-	if feishuCallback != nil {
-		securedMux.Handle(joinMCPRoute(basePath, "/feishu/callback"), mcpHTTPSecurityMiddleware(feishuCallback, baseURL))
-	}
 	return securedMux
 }
 
@@ -567,23 +517,6 @@ func validateMCPOAuthOptions(options mcpCommandOptions) error {
 		return errors.New(tr("OAuth settings are configured but --oauth (VOLCENGINE_MCP_OAUTH) is not enabled; enable it or remove the OAuth settings"))
 	}
 	return nil
-}
-
-func newMCPServer(serverTransport transport.ServerTransport, invoker mcpAPIInvoker, dependencies mcpToolDependencies) (*server.Server, error) {
-	if dependencies.confirmClient != nil {
-		return nil, errors.New("managed confirmation requires streamable-http")
-	}
-	mcpServer, err := server.NewServer(
-		serverTransport,
-		server.WithServerInfo(protocol.Implementation{Name: "volcengine-cli", Version: clientVersion}),
-		server.WithCapabilities(protocol.ServerCapabilities{Tools: &protocol.ToolsCapability{}}),
-		server.WithLogger(quietMCPLogger{}),
-	)
-	if err != nil {
-		return nil, err
-	}
-	registerMCPTools(mcpServerRegistrar{server: mcpServer}, rootSupport, invoker, docs.New(docsUserAgent(os.LookupEnv)), dependencies.search, dependencies.scriptRunner, dependencies.requesterMetaKey, dependencies.feishuIdentityType)
-	return mcpServer, nil
 }
 
 func mcpHTTPSecurityMiddleware(next http.Handler, baseURL string) http.Handler {
@@ -704,12 +637,3 @@ func isLoopbackMCPHostname(host string) bool {
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
 }
-
-type quietMCPLogger struct{}
-
-func (quietMCPLogger) Debugf(string, ...interface{}) {}
-func (quietMCPLogger) Infof(string, ...interface{})  {}
-func (quietMCPLogger) Warnf(string, ...interface{})  {}
-func (quietMCPLogger) Errorf(string, ...interface{}) {}
-
-var _ pkg.Logger = quietMCPLogger{}

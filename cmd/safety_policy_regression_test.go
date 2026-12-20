@@ -62,7 +62,7 @@ func TestSafetyNullPolicyMustFailClosed(t *testing.T) {
 	callContext := context.WithValue(context.Background(), mcpRequestMetadataContextKey{}, mcpRequestMetadata{
 		Credentials: &mcpCredentials{AccessKeyID: "fake-ak", SecretAccessKey: "fake-sk"},
 	})
-	_, err = invoker.CallAPI(callContext, "sts", "GetCallerIdentity", "", map[string]interface{}{}, false)
+	_, err = invoker.CallAPI(callContext, "sts", "GetCallerIdentity", "", map[string]interface{}{})
 	if err != nil || atomic.LoadInt32(&requests) != 1 {
 		t.Fatalf("allow control: err=%v, HTTP requests=%d", err, atomic.LoadInt32(&requests))
 	}
@@ -70,14 +70,14 @@ func TestSafetyNullPolicyMustFailClosed(t *testing.T) {
 	if err := safety.SavePolicy(dir, &safety.Policy{Enabled: true, Rules: []safety.Rule{{Pattern: "sts:*", Action: safety.ActionDeny}}}); err != nil {
 		t.Fatal(err)
 	}
-	_, err = invoker.CallAPI(callContext, "sts", "GetCallerIdentity", "", map[string]interface{}{}, false)
+	_, err = invoker.CallAPI(callContext, "sts", "GetCallerIdentity", "", map[string]interface{}{})
 	if err == nil || !strings.Contains(err.Error(), "blocked by safety policy") || atomic.LoadInt32(&requests) != 0 {
 		t.Fatalf("deny control: err=%v, requests=%d", err, atomic.LoadInt32(&requests))
 	}
 	if err := os.WriteFile(safety.PolicyFilePath(dir), []byte("null\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	_, err = invoker.CallAPI(callContext, "sts", "GetCallerIdentity", "", map[string]interface{}{}, false)
+	_, err = invoker.CallAPI(callContext, "sts", "GetCallerIdentity", "", map[string]interface{}{})
 	if err == nil || !strings.Contains(err.Error(), "safety policy") || atomic.LoadInt32(&requests) != 0 {
 		t.Fatalf("null policy must block before HTTP: err=%v, HTTP requests=%d", err, atomic.LoadInt32(&requests))
 	}
@@ -333,7 +333,7 @@ func TestSafetyServiceAliasRulesProtectMCPCalls(t *testing.T) {
 		if err := safety.SavePolicy(dir, &safety.Policy{Enabled: true, Rules: []safety.Rule{{Pattern: ruleService + ":Delete*", Action: safety.ActionDeny}}}); err != nil {
 			t.Fatal(err)
 		}
-		_, err := invoker.CallAPI(callContext, "rdsmysqlv2", "DeleteDBInstance", "", map[string]interface{}{}, true)
+		_, err := invoker.CallAPI(callContext, "rdsmysqlv2", "DeleteDBInstance", "", map[string]interface{}{})
 		if err == nil || !strings.Contains(err.Error(), "blocked by safety policy") || atomic.LoadInt32(&requests) != 0 {
 			t.Fatalf("rule=%s: err=%v, HTTP requests=%d; want denial before HTTP", ruleService, err, atomic.LoadInt32(&requests))
 		}

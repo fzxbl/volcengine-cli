@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rsa"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/modelcontextprotocol/go-sdk/auth"
 )
 
 const mcpOAuthMetadataPath = "/.well-known/oauth-protected-resource"
@@ -41,6 +43,13 @@ func mcpTokenClaimsFromContext(ctx context.Context) (*mcpTokenClaims, bool) {
 
 func mcpOAuthMiddleware(verifier mcpTokenVerifier, resourceMetadataURL string, requiredScopes []string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
+		// Bind SDK sessions to the bearer after the existing OAuth and scope checks.
+		bound := auth.RequireBearerToken(func(ctx context.Context, token string, _ *http.Request) (*auth.TokenInfo, error) {
+			if _, ok := mcpTokenClaimsFromContext(ctx); !ok {
+				return nil, auth.ErrInvalidToken
+			}
+			return &auth.TokenInfo{UserID: fmt.Sprintf("%x", sha256.Sum256([]byte(token)))}, nil
+		}, &auth.RequireBearerTokenOptions{AllowMissingExpiration: true})(next)
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			authorization := strings.TrimSpace(r.Header.Get("Authorization"))
 			parts := strings.Fields(authorization)
@@ -58,7 +67,7 @@ func mcpOAuthMiddleware(verifier mcpTokenVerifier, resourceMetadataURL string, r
 				return
 			}
 			ctx := context.WithValue(r.Context(), mcpTokenClaimsContextKey{}, claims)
-			next.ServeHTTP(w, r.WithContext(ctx))
+			bound.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
 }

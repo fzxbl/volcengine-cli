@@ -94,18 +94,7 @@ MCP API 调用按以下顺序解析 Region：
 
 ## 安全策略
 
-每次 `call_api` 都会重新加载并检查 `~/.volcengine/safety-policy.json` 及其环境变量覆盖。命中 `deny` 时返回 Tool 错误，不发送云端请求；命中 `confirm` 时同样返回 Tool 错误，要求 Agent 说明操作并征求用户确认。用户明确同意后，使用 `yes: true` 重试同一个 Tool 调用：
-
-```json
-{
-  "service": "ecs",
-  "api": "UpdateInstance",
-  "parameters": {"InstanceId": "i-xxxxx"},
-  "yes": true
-}
-```
-
-`yes` 为非必填参数，默认 `false`，只能跳过 `confirm`，不能绕过 `deny`。每次新操作先不传此参数，仅遇确认拦截才简要说明目标和影响，询问是否继续，然后结束当前轮次并等待用户的新回复。确认后由 Agent 内部传入 `yes: true`，按原参数重试一次，无需用户理解或操作此参数。重试后即丢弃批准，即使失败。仅限一次是 Agent 行为约束，不是布尔参数强制保证。详见[配置管理：安全策略](3-Configuration-zh.md#安全策略safety-policy)。
+每次 `call_api` 都会重新加载安全策略。`deny` 直接拒绝，`confirm` 在原 MCP 会话发起表单确认。客户端需支持 MCP 2025-11-25 的 `elicitation.form`。只有明确返回布尔值 `approve=true` 的同意答复才会执行。模型传入的 `yes`、取消、超时或缺失客户端能力均不能放行。普通 CLI 命令仍使用原来的确认方式。
 
 <a id="api-检索"></a>
 
@@ -172,7 +161,7 @@ result = {"instances": len(instances), "types": len(details)}
 
 ### 安全策略
 
-脚本发起的每个 API 调用都会重新加载并评估安全策略，运行期间新增的规则会作用于下一个调用。`deny` 规则以 `SafetyDenied` 拒绝该调用。允许的 API（包括写操作）正常执行。脚本按整体确认：未批准时，第一个受 `confirm` 规则保护的调用不会发送，并且整个运行停止（状态为 `aborted`，错误码为 `SafetyConfirmationRequired`），即使脚本捕获了 `APIError` 也是如此。Agent 说明整个脚本做什么，等待用户的新回复批准，然后用相同的代码和参数并设置 `yes: true`（`ve script run` 使用 `--yes`）重新运行该脚本。这次运行会发送所有受 `confirm` 规则保护的调用；`deny` 规则仍然生效，运行结束后即丢弃批准。改用 `call_api` 逐个执行受保护操作，可能重复执行脚本已经做过的操作。调用日志中状态为 `ok` 或 `unknown` 的调用，以及以 `InternalError` 等服务端错误失败的调用（停止前由 `allow` 规则放行），可能已经变更了资源，会在批准后的运行中再次执行，Agent 需要告知用户。脚本刻意不遵循 `VOLCENGINE_SAFETY_SKIP_CONFIRM`。
+脚本发起的每个 API 调用都会重新加载安全策略。`deny` 始终拒绝该调用。首个需要确认的 API 会触发一次 MCP 表单，请先核对本次脚本及参数。同意只覆盖本次运行中的 `confirm` 操作，拒绝或超时会中止执行。请根据日志核对已经完成的调用，避免重复运行。
 
 ### 身份绑定
 
@@ -205,7 +194,7 @@ result = {"instances": len(instances), "types": len(details)}
 
 ### 命令行
 
-`ve script run --file script.py [--args '{"key":"value"}' | --args-file args.json]` 在不经过 MCP 的情况下按相同约定运行脚本，并输出 JSON 报告。支持 `--profile`、`--region`、`--python`、`--max-calls`、`--max-concurrency`、`--timeout-seconds`、`--call-timeout-seconds` 和 `--yes`（整体批准脚本，等同于 `yes: true`）；状态不是 `succeeded` 时以非零码退出。由于它会执行本地代码，环境中必须设置 `VOLCENGINE_SCRIPT_RUN_ENABLED=true`。只用命令行参数不够：仅被允许执行 `ve` 命令的 Agent 可以自行添加参数。Ctrl-C 会像 MCP 取消一样取消运行。
+`ve script run --file script.py [--args '{"key":"value"}' | --args-file args.json]` 在不经过 MCP 的情况下按相同约定运行脚本，并输出 JSON 报告。支持 `--profile`、`--region`、`--python`、`--max-calls`、`--max-concurrency`、`--timeout-seconds`、`--call-timeout-seconds` 和 `--yes`（整体批准脚本）；状态不是 `succeeded` 时以非零码退出。由于它会执行本地代码，环境中必须设置 `VOLCENGINE_SCRIPT_RUN_ENABLED=true`。只用命令行参数不够：仅被允许执行 `ve` 命令的 Agent 可以自行添加参数。Ctrl-C 会像 MCP 取消一样取消运行。
 
 ### 托管执行约定
 
@@ -362,31 +351,31 @@ HTTP 服务默认只监听 `127.0.0.1:8888`。只有在正确部署认证和 TLS
 
 ## A2A 受管确认
 
-将 `MCP_CONFIRM_CONFIG` 设为内联 JSON 可启用专用实例。提前通过密钥管理系统注入两个不同的、各至少 32 字节的随机值，分别用作网关令牌 `VOLCENGINE_MCP_TOKEN` 和委托签名密钥 `A2A_MCP_SECRET`。以下示例把查询实例也设为 `write`，便于验证完整确认流程。部署时请替换来源、目标 Agent、授权范围、服务名和确认服务地址，使其与控制面下发的配置一致。
+将 `MCP_CONFIRM_CONFIG` 设为内联 JSON 可启用专用实例。提前通过密钥管理系统注入两个不同的、各至少 32 字节的随机值，分别用作网关令牌 `VOLCENGINE_MCP_TOKEN` 和委托签名密钥 `A2A_MCP_SECRET`。以下示例把查询实例也设为 `write`，便于验证完整确认流程。部署时请替换来源、目标 Agent、授权范围和服务名，使其与控制面下发的配置一致。
 
 ```sh
 export VOLCENGINE_MCP_CONFIRM_ALLOW_REQUESTERS='alice,bob'
-export MCP_CONFIRM_CONFIG='{"issuer":"0123abcd","agent_id":"00000000-0000-4000-8000-000000000001","url":"https://ops-runtime.example.com","service":"ops","secret_env":"A2A_MCP_SECRET","scopes":[{"skill_id":"ve.instances","tool":"call_api","resource":"ve/ecs","effect":"write","bindings":{"service":"ecs","api":"DescribeInstances","region":"cn-beijing"}}]}'
+export MCP_CONFIRM_CONFIG='{"issuer":"0123abcd","agent_id":"00000000-0000-4000-8000-000000000001","service":"ops","secret_env":"A2A_MCP_SECRET","scopes":[{"skill_id":"ve.instances","tool":"call_api","resource":"ve/ecs","effect":"write","bindings":{"service":"ecs","api":"DescribeInstances","region":"cn-beijing"}}]}'
 ve mcp --transport streamable-http
 ```
 
 - 受管模式使用官方 Go SDK 的有状态 Streamable HTTP，协商 MCP `2025-11-25`。客户端需要声明 `elicitation.form`，按用户登录还需 `elicitation.url`。每个 HTTP 请求均须携带网关 Bearer 令牌，初始化后须保留 `Mcp-Session-Id`。反向代理需关闭 SSE 响应缓冲，并把同一会话的请求路由到同一实例。空闲会话 5 分钟后关闭。
 - 每次 `tools/call` 都必须携带网关签名的 `_meta` 委托。服务用签名身份校验非空白名单，拒绝请求头云凭证。静态模式须从密钥管理系统注入 `VOLCENGINE_ACCESS_KEY` 和 `VOLCENGINE_SECRET_KEY`，临时凭证还需 `VOLCENGINE_SESSION_TOKEN`。缺少任一密钥时拒绝启动。此模式禁止 `--profile`，不使用本机配置、OIDC 或机器角色，无需配置飞书或 Redis。
 - 只开放 `call_api`。每项授权固定 `service`、`api` 和 `region`，仅允许额外提交 `parameters` 对象。禁止 `yes`、重复的 `Action` 或 `Version`、冲突的地域和空值参数。写操作必须配置为 `write`。
-- 本地 `deny` 优先于登录和确认。所有 `write`、官方预设识别的敏感读取以及本地 `confirm` 规则命中的操作都会同步等待。工具通过当前 MCP 会话发送 `elicitation/create` 表单。入口渠道适配器向原会话用户发卡。仅收到 `accept` 和 `approve=true` 仍不能执行。CLI 须向配置的决定服务提交 `POST /v1/confirmations/{operationId}/claim`，对同一签名操作及参数摘要成功领取一次性授权后才执行。该领取接口属于应用的安全控制。拒绝、超时、校验或领取失败均终止调用。统一卡片展示完整签名参数，原卡片需要脱敏的字段和 URL 查询参数会在发卡前被拦截。云端写请求收到错误时不会自动重试。
+- 本地拒绝规则优先于登录和确认。所有写操作、敏感读取以及命中确认规则的操作都通过原会话发起 MCP 表单。仅接受 `{"action":"accept","content":{"approve":true}}`。取消、拒绝、超时、无此能力和无效答复均阻止执行。入口 Agent 展示已签名的原始参数，敏感参数在展示前被拒绝。
 - 按用户登录时增加 `--user-device-login`，配置 `VOLCENGINE_MCP_FEISHU_IDENTITY_TYPE=user_id`、`VOLCENGINE_MCP_REDIS_ADDR` 和 `VOLCENGINE_MCP_DEVICE_KEY`（所有副本共享同一份 32 字节随机密钥的标准 Base64 编码）。每次调用都要验证签名中的 `user_id`。无需配置固定飞书应用、应用密钥或卡片回调，实例也不会启用这些组件。
 - 工具以 `elicitation/create` 的 `url` 模式请求登录，入口应用私下展示授权链接。模型看不到链接、设备码和令牌。用户同意打开链接后，工具按云服务要求的间隔向火山令牌接口换证。用户在浏览器完成授权且换证成功后才能使用凭证。设备授权最多等待 5 分钟，若设备码、签名或本次请求先到期则提前终止。拒绝、取消、超时或交互失败都会阻止调用。写操作仍需单独确认。
 - Redis 中的受管授权按前缀、签发方、目标 Agent、服务、飞书租户和用户隔离，使用 AES-256-GCM 加密。同一用户可在同一授权范围内跨入口应用复用登录，最长 12 小时，续期不会延长该期限。受管模式使用独立缓存，切换后需要重新授权一次。
 
-保留原有独立模式请移除 `MCP_CONFIRM_CONFIG`。空值或配置错误会导致启动失败。独立实例拒绝含委托的请求，受管调用失败也不会回退到固定飞书应用。下文关于请求头与未签名身份字段的说明只适用于独立模式。
+普通模式不设置 `MCP_CONFIRM_CONFIG`。空值或格式错误会导致启动失败。普通实例拒绝带有委托的请求。
 
 ## 独立模式下的多用户设备登录
 
-在已配置飞书强确认、静态网关 token 和 Redis 的服务上，使用 `ve mcp --transport streamable-http --user-device-login` 开启。必须有可信网关提供的用户身份。`VOLCENGINE_MCP_CONFIRM_ALLOW_REQUESTERS` 未设置时不限制人员，显式为空则拒绝所有人。需要独立的 `VOLCENGINE_MCP_DEVICE_KEY`（32 字节随机密钥的标准 Base64 编码，所有副本一致）。不能同时指定 profile。
+设置 `VOLCENGINE_MCP_TOKEN` 即启用可信网关和 MCP 会话确认。调用方须支持表单。需要用户设备登录时使用 `ve mcp --transport streamable-http --user-device-login`，配置 Redis 和设备密钥。只有设备登录依赖 Redis。
 
 **信任边界**：静态 token 认证网关。仅允许可信网关持有它，通过安全链路接入。网关必须验证最终用户，并覆盖每次 tools/call 的 `_meta` 发起人字段（默认 `volcengine.com/requester`，可用 `VOLCENGINE_MCP_REQUESTER_META_KEY` 修改），填入同一飞书应用下的 open_id。共享 token 的持有者可指定任意白名单身份。此模式关闭 requester 请求头回退，忽略请求头云凭证、本机 profile 和默认凭证链。
 
-首次允许的 call_api 通过飞书私信发送设备授权卡片。请核实是本人发起，点击「前往火山引擎授权」打开已预填用户码的链接，选择正确账号并授权，回到卡片点击「已授权」。请勿转发链接。服务端验证成功后自动继续原调用。点击「拒绝授权」、超时或取消请求将终止调用。设备授权阶段最多等待 5 分钟，设备码或上游请求更早过期时提前结束。
+首次调用通过 MCP URL 请求设备授权。核对本次请求和所选云账号，完成授权后返回客户端继续。服务端验证云端凭证后才继续执行。设备码、上游请求或五分钟等待时限中任何一项到期都会阻止调用。
 
 登录沿用 ve login 的 Console:All:All 范围，实际权限由所选云身份决定。绑定依据是完成设备授权的账号，系统不校验飞书用户和云账号是否同一自然人。登录不代替危险操作的单次确认。公开 API 目录和文档查询不需要登录。
 
@@ -396,4 +385,4 @@ ve mcp --transport streamable-http
 - 超过 12 小时或火山明确拒绝刷新令牌时，需要重新完成设备授权。没有刷新令牌的授权（包括旧版缓存）只复用到 STS 到期。临时网络故障会阻止本次调用，并保留授权供下次重试。Redis 或解密失败时阻止调用。
 - 写操作审批仍逐次执行。审批期间 STS 到期时，只允许刷新原登录的凭证。如果授权已过期或被另一登录取代，需要重新发起调用和审批。
 
-配置 `VOLCENGINE_MCP_FEISHU_IDENTITY_TYPE`（open_id、user_id 或 union_id）启用双身份：`VOLCENGINE_MCP_REQUESTER_META_KEY=identity_id` 用于业务白名单和审计，网关同时覆盖 `feishu_<类型>` 用于设备授权与确认卡片。凭证按业务身份和接收人类型、ID 共同隔离。未配置时保留原单身份模式。
+配置 `VOLCENGINE_MCP_FEISHU_IDENTITY_TYPE`（open_id、user_id 或 union_id）启用双身份。`VOLCENGINE_MCP_REQUESTER_META_KEY=identity_id` 用于业务白名单和审计，可信网关同时覆盖 `feishu_<类型>` 用于隔离设备授权缓存。

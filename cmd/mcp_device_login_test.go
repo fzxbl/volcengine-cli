@@ -33,25 +33,25 @@ func TestMCPDeviceLoginIsolation(t *testing.T) {
 	t.Setenv("VOLCENGINE_LOGIN_HEADERS", "")
 	mr := miniredis.RunT(t)
 	var starts, polls, calls int32
-	delivered := make(chan map[string]string, 8)
+	delivered, decision := make(chan string, 1), make(chan string, 1)
+	session := testElicitor(func(ctx context.Context, p *mcp.ElicitParams) (*mcp.ElicitResult, error) {
+		if p.Mode != "url" || p.ElicitationID == "" || strings.Contains(p.URL, "private") {
+			t.Error("invalid login request")
+		}
+		delivered <- p.URL
+		select {
+		case action := <-decision:
+			return &mcp.ElicitResult{Action: action}, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case consoleDeviceAuthorizationPath:
 			n := atomic.AddInt32(&starts, 1)
 			fmt.Fprintf(w, `{"device_code":"private-%d","user_code":"human-%d","verification_uri":"https://signin.volcengine.com/authorize/oauth/device?trace_id=sample","expires_in":120,"interval":1}`, n, n)
-		case "/open-apis/auth/v3/tenant_access_token/internal":
-			fmt.Fprint(w, `{"tenant_access_token":"test","expire":3600}`)
-		case "/open-apis/im/v1/messages":
-			if r.URL.Query().Get("receive_id_type") != "open_id" {
-				t.Error("wrong delivery type")
-			}
-			var msg map[string]string
-			if err := json.NewDecoder(r.Body).Decode(&msg); err != nil {
-				t.Error(err)
-			}
-			delivered <- msg
-			fmt.Fprint(w, `{"code":0}`)
 		case consoleTokenPath:
 			if atomic.AddInt32(&polls, 1) == 1 {
 				w.WriteHeader(400)
@@ -92,11 +92,12 @@ func TestMCPDeviceLoginIsolation(t *testing.T) {
 	restricted := replica([]string{"alice"})
 	call := func(i *volcengineMCPInvoker, id string) error {
 		ctx := context.WithValue(context.Background(), mcpRequestMetadataContextKey{}, mcpRequestMetadata{Requester: id, Recipient: "ou_" + id, Credentials: &mcpCredentials{AccessKeyID: "header", SecretAccessKey: "header"}})
+		ctx = confirmclient.WithSession(ctx, session)
 		region := "cn-beijing"
 		if id == "bob" {
 			region = "cn-shanghai"
 		}
-		_, err := i.CallAPI(ctx, "sts", "GetCallerIdentity", region, nil, true)
+		_, err := i.CallAPI(ctx, "sts", "GetCallerIdentity", region, nil)
 		return err
 	}
 	if call(restricted, "mallory") == nil || call(replica([]string{}), "alice") == nil {
@@ -112,57 +113,17 @@ func TestMCPDeviceLoginIsolation(t *testing.T) {
 		go func() { done <- call(a, id) }()
 		return done
 	}
-	receive := func(id string, n int, done <-chan error) string {
+	receive := func(n int, done <-chan error) {
 		t.Helper()
-		var msg map[string]string
 		select {
-		case msg = <-delivered:
+		case link := <-delivered:
+			if !strings.HasSuffix(link, fmt.Sprintf("user_code=human-%d", n)) {
+				t.Fatal("wrong login URL")
+			}
 		case err := <-done:
-			t.Fatalf("returned before feedback: %v", err)
+			t.Fatalf("early return %v", err)
 		case <-time.After(3 * time.Second):
-			t.Fatal("missing card")
-		}
-		var card struct {
-			Elements []struct {
-				Actions []struct {
-					URL   string
-					Value struct{ Token, Action, Ns string }
-					Text  struct{ Content string }
-				}
-			}
-		}
-		if msg["receive_id"] != "ou_"+id || !strings.Contains(msg["content"], "12 小时") || msg["msg_type"] != "interactive" || strings.Contains(msg["content"], "private") || json.Unmarshal([]byte(msg["content"]), &card) != nil || len(card.Elements) != 3 {
-			t.Fatalf("incorrect delivery: %v", msg)
-		}
-		link := card.Elements[1].Actions[0].URL
-		if link != fmt.Sprintf("https://signin.volcengine.com/authorize/oauth/device?trace_id=sample&user_code=human-%d", n) {
-			t.Fatal(link)
-		}
-		buttons := card.Elements[2].Actions
-		token := buttons[0].Value.Token
-		if token == "" || buttons[1].Value.Token != token || buttons[0].Value.Ns != "vecli" || buttons[1].Value.Ns != "vecli" || buttons[0].Text.Content != "已授权" || buttons[1].Text.Content != "拒绝授权" || buttons[0].Value.Action != "approve" || buttons[1].Value.Action != "reject" {
-			t.Fatal(buttons)
-		}
-		channel := "test:confirm:" + token
-		for until := time.Now().Add(time.Second); mr.PubSubNumSub(channel)[channel] == 0; {
-			if time.Now().After(until) {
-				t.Fatal("call did not wait")
-			}
-			time.Sleep(time.Millisecond)
-		}
-		select {
-		case err := <-done:
-			t.Fatalf("early return: %v", err)
-		default:
-		}
-		return token
-	}
-	click := func(token, id, action, want string) {
-		t.Helper()
-		h := newFeishuCallbackHandler(b.deviceLogin.store, cbKey, nil)
-		rr := cbRun(h, cbReq(encBody(t, event2(action, token, "ou_"+id)), ""))
-		if rr.Code != 200 || !strings.Contains(rr.Body.String(), want) || strings.Contains(rr.Body.String(), "user_code") {
-			t.Fatal(rr.Body.String())
+			t.Fatal("missing login URL")
 		}
 	}
 	wait := func(done <-chan error) error {
@@ -177,14 +138,14 @@ func TestMCPDeviceLoginIsolation(t *testing.T) {
 	}
 	for n, id := range []string{"alice", "bob"} {
 		done := start(id)
-		token := receive(id, n+1, done)
+		receive(n+1, done)
 		if err := call(b, id); err != errDeviceBusy {
 			t.Fatalf("parallel login: %v", err)
 		}
 		if n == 0 && (atomic.LoadInt32(&polls) != 0 || atomic.LoadInt32(&calls) != 0) {
 			t.Fatal("ran before decision")
 		}
-		click(token, id, "approve", "验证授权")
+		decision <- "accept"
 		if err := wait(done); err != nil {
 			t.Fatal(err)
 		}
@@ -236,32 +197,29 @@ func TestMCPDeviceLoginIsolation(t *testing.T) {
 		t.Fatal("credentials persisted beyond login window")
 	}
 	done := start("alice")
-	click(receive("alice", 3, done), "alice", "approve", "验证授权")
+	receive(3, done)
+	decision <- "accept"
 	if err := wait(done); err == nil || !strings.Contains(err.Error(), "denied") || strings.Contains(err.Error(), "sensitive") {
 		t.Fatalf("denial: %v", err)
 	}
 	done = start("alice")
-	click(receive("alice", 4, done), "alice", "reject", "已拒绝授权")
-	if err := wait(done); err == nil || !strings.Contains(err.Error(), "rejected") {
-		t.Fatal(err)
-	}
-	done = start("alice")
-	click(receive("alice", 5, done), "mallory", "approve", "已拒绝授权")
-	if err := wait(done); err == nil || !strings.Contains(err.Error(), "rejected") {
-		t.Fatal(err)
+	receive(4, done)
+	decision <- "decline"
+	if err := wait(done); err == nil {
+		t.Fatal("declined login accepted")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
+	ctx = confirmclient.WithSession(ctx, session)
 	timed := make(chan error, 1)
 	go func() {
 		_, err := a.deviceLogin.authorize(context.WithValue(ctx, mcpRequestMetadataContextKey{}, mcpRequestMetadata{Recipient: "ou_alice"}), "alice")
 		timed <- err
 	}()
-	late := receive("alice", 6, timed)
+	receive(5, timed)
 	if err := wait(timed); err == nil {
 		t.Fatal("accepted timeout")
 	}
-	click(late, "alice", "approve", "已超时")
 	if polls != 4 || mr.Exists(keys[0]) || mr.Exists(keys[1]) {
 		t.Fatal("unexpected poll or retained lease")
 	}
@@ -278,13 +236,11 @@ func deviceTestReplica(t *testing.T, mr *miniredis.Miniredis, endpoint string, i
 	t.Helper()
 	db := redis.NewClient(&redis.Options{Addr: mr.Addr(), MaxRetries: -1})
 	t.Cleanup(func() { db.Close() })
-	d, err := newMCPDeviceLogin(mcpCommandOptions{Transport: mcpTransportStreamableHTTP, ConfirmAllowRequesters: ids}, &strongConfirmRuntime{redis: db, store: newRedisPendingStore(db, "test:"), feishu: newFeishuClient("", "", "vecli")})
+	d, err := newMCPDeviceLogin(mcpCommandOptions{Transport: mcpTransportStreamableHTTP, ConfirmAllowRequesters: ids, FeishuIdentityType: "open_id"}, &strongConfirmRuntime{redis: db})
 	if err != nil {
 		t.Fatal(err)
 	}
 	d.console = NewConsoleOAuthClient(&ConsoleOAuthClientConfig{EndpointURL: endpoint})
-	d.feishu.baseURL = endpoint
-	d.feishu.identityType = "open_id"
 	return &volcengineMCPInvoker{deviceLogin: d, reloadConfig: func() *Configure { panic("accessed shared profile") }}
 }
 
@@ -476,7 +432,6 @@ func managedDeviceReplica(t *testing.T, mr *miniredis.Miniredis, endpoint, effec
 	o := managedTestOptions(t, endpoint, effect)
 	o.UserDeviceLogin, o.FeishuIdentityType, o.RedisAddr = true, "user_id", mr.Addr()
 	// Even stale standalone settings must never activate local delivery.
-	o.FeishuAppID, o.FeishuAppSecret, o.FeishuCardEncryptKey = "old", "old", "old"
 	runtime, err := newStrongConfirmRuntime(o)
 	if err != nil {
 		t.Fatal(err)
@@ -485,9 +440,6 @@ func managedDeviceReplica(t *testing.T, mr *miniredis.Miniredis, endpoint, effec
 	d, err := newMCPDeviceLogin(o, runtime)
 	if err != nil {
 		t.Fatal(err)
-	}
-	if d.feishu != nil || d.store != nil || runtime.callback != nil {
-		t.Fatal("legacy login delivery enabled on a managed instance")
 	}
 	d.console = NewConsoleOAuthClient(&ConsoleOAuthClientConfig{EndpointURL: endpoint})
 	return &volcengineMCPInvoker{deviceLogin: d, confirmer: runtime.confirmer, reloadConfig: func() *Configure { panic("accessed shared profile") }}
@@ -573,7 +525,7 @@ func TestMCPDeviceLoginDuringManagedApproval(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
-		_, err = inv.CallAPI(ctx, "ecs", "DescribeInstances", "cn-beijing", map[string]any{"MaxResults": 1}, false)
+		_, err = inv.CallAPI(ctx, "ecs", "DescribeInstances", "cn-beijing", map[string]any{"MaxResults": 1})
 		if (!replace && err != nil) || (replace && err != errDeviceExpired) || atomic.LoadInt32(&refreshes) != 1 || atomic.LoadInt32(&calls) != 1 {
 			t.Fatalf("replaced=%v: err=%v refreshes=%d calls=%d", replace, err, refreshes, calls)
 		}
@@ -591,18 +543,18 @@ func TestManagedDeviceLogin(t *testing.T) {
 	const baseURL = "https://signin.volcengine.com/authorize/oauth/device"
 	for _, tc := range []struct{ name, want string }{
 		{"approved", "start url poll poll confirm cloud"},
-		{"personal", "start url poll form claim cloud"},
-		{"personal count", "start url poll form claim cloud cloud"},
+		{"personal", "start url poll form cloud"},
+		{"personal count", "start url poll form cloud cloud"},
 		{"personal declined", "start url poll form"},
 		{"personal denied by policy", ""},
-		{"claim denied", "start url poll form claim"},
+		{"form denied", "start url poll form"},
 		{"managed read", "start url poll cloud"},
 		{"managed count", "start url poll cloud cloud"},
-		{"managed sensitive read", "start url poll form claim cloud"},
-		{"managed write", "start url poll form claim cloud"},
-		{"managed ambiguous write", "start url poll form claim cloud"},
-		{"managed local confirm", "start url poll form claim cloud"},
-		{"managed claim denied", "start url poll form claim"},
+		{"managed sensitive read", "start url poll form cloud"},
+		{"managed write", "start url poll form cloud"},
+		{"managed ambiguous write", "start url poll form cloud"},
+		{"managed local confirm", "start url poll form cloud"},
+		{"managed form denied", "start url poll form"},
 		{"managed local deny", ""},
 		{"unsafe link", "start"},
 		{"undelivered", "start url"},
@@ -633,7 +585,7 @@ func TestManagedDeviceLogin(t *testing.T) {
 				args = `{"api":"DescribeInstances","countAllPages":true,"parameters":{"MaxResults":1,"ProjectName":"payments"},"region":"cn-shanghai","service":"ecs"}`
 			case "managed sensitive read":
 				args = `{"api":"DescribeInstanceVncUrl","region":"cn-beijing","service":"ecs"}`
-			case "managed write", "managed ambiguous write", "managed claim denied":
+			case "managed write", "managed ambiguous write", "managed form denied":
 				args = `{"api":"DeleteInstance","region":"cn-beijing","service":"ecs"}`
 			case "managed local confirm":
 				t.Setenv(safety.EnvPolicyRules, "*:*=confirm")
@@ -649,6 +601,9 @@ func TestManagedDeviceLogin(t *testing.T) {
 				if p.Mode == "form" {
 					trace = append(trace, "form")
 					mu.Unlock()
+					if strings.HasSuffix(tc.name, "form denied") {
+						return &mcp.ElicitResult{Action: "cancel"}, nil
+					}
 					if tc.name == "personal declined" {
 						return &mcp.ElicitResult{Action: "decline"}, nil
 					}
@@ -702,14 +657,6 @@ func TestManagedDeviceLogin(t *testing.T) {
 					}
 					data, _ := json.Marshal(STSCredentials{AccessKeyID: "signed", SecretAccessKey: "secret", SessionToken: "session"})
 					json.NewEncoder(w).Encode(ConsoleTokenResponse{AccessToken: string(data), ExpiresIn: 900, RefreshToken: "private-refresh"})
-				case "POST /v1/confirmations/op/claim":
-					trace = append(trace, "claim")
-					if tc.name == "claim denied" || tc.name == "managed claim denied" {
-						w.WriteHeader(http.StatusForbidden)
-						return
-					}
-					digest := fmt.Sprintf("sha256:%x", sha256.Sum256(req.RawArguments))
-					json.NewEncoder(w).Encode(map[string]any{"confirmationId": "cid", "operationId": "op", "effect": "EXECUTE", "digest": digest, "state": "CONFIRMED", "expiresAt": time.Now().Add(time.Minute)})
 				case "POST /", "GET /":
 					trace = append(trace, "cloud")
 					if !strings.Contains(r.Header.Get("Authorization"), "Credential=signed/") || r.Header.Get("X-Security-Token") != "session" {
@@ -752,9 +699,9 @@ func TestManagedDeviceLogin(t *testing.T) {
 			t.Setenv("VOLCENGINE_ENDPOINT", server.URL)
 			mr := miniredis.RunT(t)
 			inv := managedDeviceReplica(t, mr, server.URL, effect)
-			personal := strings.HasPrefix(tc.name, "personal") || tc.name == "claim denied"
+			personal := strings.HasPrefix(tc.name, "personal") || tc.name == "form denied"
 			audit := &fakeConfirmAuditor{}
-			inv.confirmer.(*feishuConfirmer).auditor = audit
+			inv.confirmer.(*elicitationConfirmer).auditor = audit
 			if personal {
 				inv.deviceLogin.managed.Scopes[0].Bindings = map[string]string{}
 			} else if effect != "managed" {

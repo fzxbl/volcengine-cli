@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/modelcontextprotocol/go-sdk/auth"
 )
 
 type staticMCPTokenVerifier struct {
@@ -108,6 +109,9 @@ func TestMCPOAuthMiddlewareRequiresBearerToken(t *testing.T) {
 
 func TestMCPOAuthMiddlewareAcceptsVerifiedBearerToken(t *testing.T) {
 	handler := mcpOAuthMiddleware(staticMCPTokenVerifier{claims: &mcpTokenClaims{Subject: "user", Scopes: []string{"mcp:use"}}}, "https://mcp.example.com/.well-known/oauth-protected-resource", []string{"mcp:use"})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if info := auth.TokenInfoFromContext(r.Context()); info == nil || info.UserID == "" || info.UserID == "valid-token" {
+			t.Fatal("missing opaque SDK session owner")
+		}
 		claims, ok := mcpTokenClaimsFromContext(r.Context())
 		if !ok || claims.Subject != "user" {
 			t.Fatalf("claims missing from context: %#v", claims)

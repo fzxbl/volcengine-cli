@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/fzxbl/mcp-toolify/confirmclient"
 	"github.com/volcengine/volcengine-cli/internal/safety"
 )
 
@@ -25,12 +26,7 @@ func mcpSafetyAction(policy *safety.Policy, info safety.CommandInfo, metadata mc
 	return action
 }
 
-// enforceMCPSafety is the call_api safety gate. When a strong confirmer is
-// configured, a confirm rule is approved only by the confirmer's decision and
-// the model-supplied yes flag is ignored. Without a confirmer the legacy
-// yes-based behavior is kept.
-func (i *volcengineMCPInvoker) enforceMCPSafety(ctx context.Context, policy *safety.Policy, product, action, region string, params map[string]interface{}, yes bool) error {
-	retry := tr("call the same MCP tool again with yes=true")
+func (i *volcengineMCPInvoker) enforceMCPSafety(ctx context.Context, policy *safety.Policy, product, action, region string, params map[string]interface{}) error {
 	denied := safetyDeniedForModel()
 	info := safety.CommandInfo{Product: product, ProductAliases: safetyServiceAliases(product), Action: action}
 	metadata := mcpRequestMetadataFromContext(ctx)
@@ -50,17 +46,16 @@ func (i *volcengineMCPInvoker) enforceMCPSafety(ctx context.Context, policy *saf
 	switch decision {
 	case safety.ActionDeny:
 		// Never skippable: reuse the shared path with confirmation skipping off.
-		return enforceGivenSafetyPolicy(policy, product, action, false, false, retry, denied)
+		return enforceGivenSafetyPolicy(policy, product, action, false, false, "", denied)
 	case safety.ActionConfirm:
 		if i.confirmer == nil {
-			return enforceGivenSafetyPolicy(policy, product, action, yes, false, retry, denied)
+			return confirmclient.RequestApproval(ctx, defaultMCPConfirmTimeout, fmt.Sprintf("火山引擎 %s / %s · %s\n参数 %s", product, action, region, paramsSummary(params)))
 		}
 		approved, err := i.confirmer.Confirm(ctx, confirmOperation{
 			Product:   product,
 			Action:    action,
 			Region:    region,
 			Requester: metadata.Requester,
-			Recipient: metadata.Recipient,
 			Purpose:   metadata.Purpose,
 			Params:    params,
 		})

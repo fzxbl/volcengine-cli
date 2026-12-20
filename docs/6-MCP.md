@@ -94,18 +94,7 @@ Unlike regular CLI API commands, MCP calls use `cn-beijing` when no region is co
 
 ## Safety Policy
 
-Every `call_api` request reloads and evaluates `~/.volcengine/safety-policy.json` and its environment overrides. A `deny` match returns a tool error without sending the cloud request. A `confirm` match also returns a tool error instructing the agent to explain the operation and ask the user for approval. After explicit approval, repeat the same tool call with `yes: true`:
-
-```json
-{
-  "service": "ecs",
-  "api": "UpdateInstance",
-  "parameters": {"InstanceId": "i-xxxxx"},
-  "yes": true
-}
-```
-
-`yes` is optional and defaults to `false`. It skips only `confirm` and cannot bypass `deny`. Omit it on each new operation. Only after a confirmation error, briefly explain the target and impact, ask to continue, then end the turn and wait for a new user reply. After approval, internally set `yes: true` for one unchanged retry without asking the user to handle this parameter. Discard approval after the attempt, even on failure. Single-use approval is agent guidance, not enforced by this boolean. See [Configuration: Safety Policy](3-Configuration.md#safety-policy).
+Each `call_api` reloads the safety policy. A deny blocks the request. A confirm rule sends a form over the current MCP session. The client must support MCP 2025-11-25 form elicitation and explicitly accept with boolean `approve=true`. A model-supplied `yes`, cancellation, timeout or missing capability cannot authorize the call. Regular CLI commands keep their existing confirmation behavior.
 
 <a id="api-search"></a>
 
@@ -172,7 +161,7 @@ The result has `status` (`succeeded`, `failed`, `cancelled`, `timed_out`, `abort
 
 ### Safety policy
 
-Every API call made by a script reloads and evaluates the safety policy, so a rule added while the script runs applies to its next call. A `deny` rule rejects the call with `SafetyDenied`. Allowed APIs, including writes, run normally. A script is approved as a whole: without approval, the first call that a `confirm` rule protects is not sent and stops the run (status `aborted`, error code `SafetyConfirmationRequired`), even if the script catches `APIError`. The agent explains what the whole script does, waits for a new user reply approving it, and runs the same script again unchanged with `yes: true` (`--yes` for `ve script run`). That run sends every call that `confirm` rules protect; `deny` rules still apply, and the approval is discarded after the run. Performing the protected operations one by one with `call_api` instead could repeat operations the script already did. Calls in the journal with status `ok` or `unknown`, and `failed` calls with a server-side error such as `InternalError` (those that `allow` rules permitted before the stop), may already have changed resources and run again in the approved run, so the agent tells the user about them. `VOLCENGINE_SAFETY_SKIP_CONFIRM` is deliberately not honored for scripts.
+Each API call reloads the safety policy. The first protected call asks for approval of this script run over MCP. Review the script and arguments before accepting. Approval covers only calls requiring confirmation during this run. Deny rules always apply. Decline or timeout stops the run. Check the journal for completed operations before retrying.
 
 ### Identity binding
 
@@ -205,7 +194,7 @@ If none is usable, the error lists why each local candidate was rejected. The `r
 
 ### Command line
 
-`ve script run --file script.py [--args '{"key":"value"}' | --args-file args.json]` runs the same contract without MCP and prints the JSON report. It accepts `--profile`, `--region`, `--python`, `--max-calls`, `--max-concurrency`, `--timeout-seconds`, `--call-timeout-seconds` and `--yes` (approves the whole script, like `yes: true`), and exits non-zero unless the status is `succeeded`. Because it executes local code, it requires `VOLCENGINE_SCRIPT_RUN_ENABLED=true` in the environment. A flag would not be enough: an agent that is only allowed to run `ve` commands could add a flag itself. Ctrl-C cancels the run like an MCP cancellation.
+`ve script run --file script.py [--args '{"key":"value"}' | --args-file args.json]` runs the same contract without MCP and prints the JSON report. It accepts `--profile`, `--region`, `--python`, `--max-calls`, `--max-concurrency`, `--timeout-seconds`, `--call-timeout-seconds` and `--yes` (approves the whole script), and exits non-zero unless the status is `succeeded`. Because it executes local code, it requires `VOLCENGINE_SCRIPT_RUN_ENABLED=true` in the environment. A flag would not be enough: an agent that is only allowed to run `ve` commands could add a flag itself. Ctrl-C cancels the run like an MCP cancellation.
 
 ### Hosted execution contract
 
@@ -358,11 +347,11 @@ The HTTP server binds to `127.0.0.1:8888` by default. Expose it beyond loopback 
 
 ## Managed A2A confirmation
 
-Configure a dedicated Streamable HTTP instance with two independent random secrets of at least 32 bytes each. Inject `VOLCENGINE_MCP_TOKEN` for gateway Bearer authentication and `A2A_MCP_SECRET` for delegation verification. Replace the sample identities, scope and service origin with your control plane values. The example treats a read as a write to exercise the approval flow.
+Configure a dedicated Streamable HTTP instance with two independent random secrets of at least 32 bytes each. Inject `VOLCENGINE_MCP_TOKEN` for gateway Bearer authentication and `A2A_MCP_SECRET` for delegation verification. Replace the sample identities, scope and service name with your control plane values. The example treats a read as a write to exercise the approval flow.
 
 ```sh
 export VOLCENGINE_MCP_CONFIRM_ALLOW_REQUESTERS='alice,bob'
-export MCP_CONFIRM_CONFIG='{"issuer":"0123abcd","agent_id":"00000000-0000-4000-8000-000000000001","url":"https://ops-runtime.example.com","service":"ops","secret_env":"A2A_MCP_SECRET","scopes":[{"skill_id":"ve.instances","tool":"call_api","resource":"ve/ecs","effect":"write","bindings":{"service":"ecs","api":"DescribeInstances","region":"cn-beijing"}}]}'
+export MCP_CONFIRM_CONFIG='{"issuer":"0123abcd","agent_id":"00000000-0000-4000-8000-000000000001","service":"ops","secret_env":"A2A_MCP_SECRET","scopes":[{"skill_id":"ve.instances","tool":"call_api","resource":"ve/ecs","effect":"write","bindings":{"service":"ecs","api":"DescribeInstances","region":"cn-beijing"}}]}'
 ve mcp --transport streamable-http
 ```
 
@@ -370,7 +359,7 @@ Managed mode uses the official Go SDK and stateful Streamable HTTP with MCP `202
 
 Each `tools/call` requires a signed delegation in `_meta` and an allowlisted actor. Only `call_api` is exposed. Bind `service`, `api` and `region` in every scope. Only a `parameters` object may be supplied in addition to those fields. Credential headers, `yes`, duplicate routing fields, conflicting regions and null parameter values are rejected.
 
-Local denials take precedence over login and approval. All writes, sensitive reads and locally protected calls block on an MCP `elicitation/create` form. The entry channel presents the signed operation to the original user. After an `accept` response with `approve=true`, the CLI must redeem a one-time decision bound to the exact operation and argument digest through `POST /v1/confirmations/{operationId}/claim`. The configured decision service provides this application-level authorization check. Decline, timeout or failed claim blocks execution. The card shows the full signed arguments. Fields or query strings that would be redacted on a legacy card are rejected before delivery. The SDK does not retry managed writes.
+Local denials take precedence over login and approval. Writes, sensitive reads and locally protected calls block on an MCP form. The entry channel verifies the original user and displays the signed operation. Only `{"action":"accept","content":{"approve":true}}` authorizes execution. Missing capabilities, refusal, cancellation and timeouts block execution. Sensitive arguments are rejected before delivery. The SDK does not retry managed writes.
 
 Static mode requires explicit `VOLCENGINE_ACCESS_KEY` and `VOLCENGINE_SECRET_KEY` at startup. Include `VOLCENGINE_SESSION_TOKEN` for temporary credentials. This mode rejects `--profile`, bypasses ambient credentials including machine roles, and requires no Feishu or Redis setup.
 
@@ -381,6 +370,8 @@ The tool requests login with an MCP `elicitation/create` in `url` mode. The entr
 Redis stores AES-256-GCM encrypted grants scoped to the prefix, issuer, target agent, service, Feishu tenant and user. The same user may reuse a grant across entry apps within that scope for at most 12 hours. Refreshing credentials never extends this deadline. The managed cache is separate, so users must authorize once after migration.
 
 Unset `MCP_CONFIRM_CONFIG` to retain standalone mode. Empty or invalid configuration fails at startup. Standalone instances reject delegated calls.
+
+In standalone mode, `VOLCENGINE_MCP_TOKEN` enables gateway authentication and MCP form approval. A model-supplied `yes` cannot authorize these calls. Device login requires URL elicitation, Redis and the shared device key. The CLI uses the same session for login and operation approval.
 
 ---
 

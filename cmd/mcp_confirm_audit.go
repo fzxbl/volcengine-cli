@@ -19,8 +19,7 @@ type confirmAuditEvent struct {
 	Decision  string `json:"decision"`
 	Replica   string `json:"replica"`
 	APIError  string `json:"api_error"`
-	// EnforcedBy is "allowlist" when the requester allowlist rejected the
-	// call before a card was sent; empty otherwise.
+	// EnforcedBy identifies the allowlist or delegation policy.
 	EnforcedBy string `json:"enforced_by,omitempty"`
 	// Purpose is the model's self-reported reason from _meta.purpose
 	// (unverified); empty when the caller sent none.

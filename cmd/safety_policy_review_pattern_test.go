@@ -82,7 +82,7 @@ func TestReviewSafetyPolicyPatternSyntax(t *testing.T) {
 				t.Fatal(err)
 			}
 			atomic.StoreInt32(&requests, 0)
-			_, callErr := invoker.CallAPI(callContext, "sts", "GetCallerIdentity", "", map[string]interface{}{}, false)
+			_, callErr := invoker.CallAPI(callContext, "sts", "GetCallerIdentity", "", map[string]interface{}{})
 			count := atomic.LoadInt32(&requests)
 			t.Logf("pattern=%q add error=%v listed=true matched=%v decision=%s API error=%v HTTP requests=%d", tc.pattern, addErr, decision.Matched, decision.Action, callErr, count)
 			if !tc.valid {
@@ -131,7 +131,7 @@ func TestSafetyMalformedPatternSourcesBlockRequests(t *testing.T) {
 			callContext := context.WithValue(context.Background(), mcpRequestMetadataContextKey{}, mcpRequestMetadata{
 				Credentials: &mcpCredentials{AccessKeyID: "fake-ak", SecretAccessKey: "fake-sk"},
 			})
-			_, callErr := invoker.CallAPI(callContext, "sts", "GetCallerIdentity", "", map[string]interface{}{}, false)
+			_, callErr := invoker.CallAPI(callContext, "sts", "GetCallerIdentity", "", map[string]interface{}{})
 			count := atomic.LoadInt32(&requests)
 			t.Logf("source=%s API error=%v HTTP requests=%d", source, callErr, count)
 			if callErr == nil || !strings.Contains(callErr.Error(), "service:action") || count != 0 {

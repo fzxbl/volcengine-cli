@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
@@ -40,10 +39,6 @@ func TestLocalMCP(t *testing.T) {
 	o.confirmClient, err = confirmclient.FromEnv(o.StaticToken)
 	if err != nil || o.confirmClient == nil {
 		t.Fatal("valid MCP_CONFIRM_CONFIG required")
-	}
-	origin, err := url.Parse(o.confirmClient.URL)
-	if err != nil || origin.Hostname() != "127.0.0.1" {
-		t.Fatal("confirmation service must use 127.0.0.1")
 	}
 	for _, name := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy", "VOLCENGINE_LOGIN_HEADERS", "VOLCENGINE_ENDPOINT_RESOLVER", "VOLCENGINE_PROFILE"} {
 		t.Setenv(name, "")

@@ -716,7 +716,7 @@ func TestSafetyDeniedMessagesLeaveOutRuleForModels(t *testing.T) {
 		t.Fatal(err)
 	}
 	messages := map[string]string{}
-	if _, err := invoker.CallAPI(context.Background(), "vpc", "CreateVpc", "", map[string]interface{}{}, true); err != nil {
+	if _, err := invoker.CallAPI(context.Background(), "vpc", "CreateVpc", "", map[string]interface{}{}); err != nil {
 		messages["call_api"] = err.Error()
 	}
 	if scriptErr := checkScriptSafetyPolicy("vpc", "CreateVpc", true); scriptErr != nil {

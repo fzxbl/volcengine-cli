@@ -17,15 +17,13 @@ func TestStrongConfirmWiringRejectsBadConfig(t *testing.T) {
 	}
 }
 
-func TestFeishuCallbackRouteRegisteredUnsecured(t *testing.T) {
+func TestNoFeishuCallbackRoute(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/mcp", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
-	callback := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusTeapot) })
 	options := mcpCommandOptions{
-		Transport: mcpTransportStreamableHTTP, StaticToken: "tok", FeishuAppID: "a", FeishuAppSecret: "s",
-		FeishuCardEncryptKey: "k", RedisAddr: "127.0.0.1:6379", RequesterHeader: defaultMCPRequesterHeader,
+		Transport: mcpTransportStreamableHTTP, StaticToken: "tok", RequesterHeader: defaultMCPRequesterHeader,
 	}
-	h := newMCPSecuredMux(mux, "http://127.0.0.1:8080", "", "/mcp", options, nil, nil, "", callback)
+	h := newMCPSecuredMux(mux, "http://127.0.0.1:8080", "", "/mcp", options, nil, nil, "")
 
 	do := func(path, auth string) int {
 		req := httptest.NewRequest(http.MethodPost, path, nil)
@@ -36,8 +34,8 @@ func TestFeishuCallbackRouteRegisteredUnsecured(t *testing.T) {
 		h.ServeHTTP(rec, req)
 		return rec.Code
 	}
-	if code := do("/feishu/callback", ""); code != http.StatusTeapot {
-		t.Fatalf("callback without token = %d, want handler reached (418)", code)
+	if code := do("/feishu/callback", ""); code != http.StatusNotFound {
+		t.Fatalf("callback without token = %d, want 404", code)
 	}
 	if code := do("/mcp", ""); code != http.StatusUnauthorized {
 		t.Fatalf("mcp without token = %d, want 401", code)

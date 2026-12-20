@@ -71,7 +71,7 @@ func (i *volcengineMCPInvoker) resolveConfig() (*Configure, string, string, erro
 	return cfg, profileName, profileRegion, nil
 }
 
-func (i *volcengineMCPInvoker) CallAPI(ctx context.Context, serviceName, action, callRegion string, parameters map[string]interface{}, yes bool) (map[string]interface{}, error) {
+func (i *volcengineMCPInvoker) CallAPI(ctx context.Context, serviceName, action, callRegion string, parameters map[string]interface{}) (map[string]interface{}, error) {
 	if !rootSupport.IsValidAction(serviceName, action) {
 		return nil, fmt.Errorf("unsupported API %s.%s", serviceName, action)
 	}
@@ -91,7 +91,7 @@ func (i *volcengineMCPInvoker) CallAPI(ctx context.Context, serviceName, action,
 		// Reject denied actions before sending any login or confirmation message.
 		decision := mcpSafetyAction(policy, safety.CommandInfo{Product: serviceName, ProductAliases: safetyServiceAliases(serviceName), Action: action}, metadata)
 		if decision == safety.ActionDeny {
-			return nil, i.enforceMCPSafety(ctx, policy, serviceName, action, callRegion, parameters, yes)
+			return nil, i.enforceMCPSafety(ctx, policy, serviceName, action, callRegion, parameters)
 		}
 		requiresApproval = decision == safety.ActionConfirm && i.confirmer != nil
 		grant, err = i.deviceLogin.authorize(ctx, metadata.Requester)
@@ -108,7 +108,7 @@ func (i *volcengineMCPInvoker) CallAPI(ctx context.Context, serviceName, action,
 			return nil, err
 		}
 	}
-	if err := i.enforceMCPSafety(ctx, policy, serviceName, action, callRegion, parameters, yes); err != nil {
+	if err := i.enforceMCPSafety(ctx, policy, serviceName, action, callRegion, parameters); err != nil {
 		return nil, err
 	}
 	if requiresApproval && metadata.delegation != nil {

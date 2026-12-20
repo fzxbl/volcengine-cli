@@ -10,6 +10,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"reflect"
 	"strings"
 	"sync"
@@ -96,20 +98,20 @@ func TestManagedConfirmBeforeCloud(t *testing.T) {
 	t.Setenv(safety.EnvPolicyEnabled, "true")
 	t.Setenv(safety.EnvSkipConfirm, "true")
 	for _, tc := range []struct{ name, effect, rule, want string }{
-		{"write", "write", "allow", "form claim cloud"},
-		{"count all pages", "write", "allow", "form claim cloud cloud"},
+		{"write", "write", "allow", "form cloud"},
+		{"count all pages", "write", "allow", "form cloud cloud"},
 		{"count with read grant", "read", "allow", ""},
 		{"count with caller cursor", "write", "allow", ""},
-		{"ambiguous cloud result", "write", "allow", "form claim cloud"},
+		{"ambiguous cloud result", "write", "allow", "form cloud"},
 		{"read", "read", "allow", "cloud"},
-		{"read requiring approval", "read", "confirm", "form claim cloud"},
+		{"read requiring approval", "read", "confirm", "form cloud"},
 		{"sensitive read", "read", "allow", "form"},
 		{"deny", "write", "deny", ""},
 		{"credentials removed", "write", "allow", ""},
 		{"redacted field", "write", "allow", ""},
 		{"redacted query", "write", "allow", ""},
 		{"decline", "write", "allow", "form"},
-		{"ambiguous claim", "write", "allow", "form claim"},
+		{"cancel", "write", "allow", "form"},
 		{"timeout", "write", "allow", "form"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -117,7 +119,6 @@ func TestManagedConfirmBeforeCloud(t *testing.T) {
 			var mu sync.Mutex
 			var trace []string
 			record := func(s string) { mu.Lock(); defer mu.Unlock(); trace = append(trace, s) }
-			expiry := time.Now().Add(time.Minute)
 			args := managedTestArgs
 			switch tc.name {
 			case "count all pages", "count with read grant", "count with caller cursor":
@@ -135,7 +136,6 @@ func TestManagedConfirmBeforeCloud(t *testing.T) {
 			if tc.name == "sensitive read" {
 				args = strings.Replace(args, "DescribeInstances", "DescribeInstanceVncUrl", 1)
 			}
-			digest := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(args)))
 			session := testElicitor(func(ctx context.Context, p *mcp.ElicitParams) (*mcp.ElicitResult, error) {
 				record("form")
 				if p.Mode != "form" || p.RequestedSchema == nil || p.URL != "" {
@@ -144,6 +144,8 @@ func TestManagedConfirmBeforeCloud(t *testing.T) {
 				switch tc.name {
 				case "decline", "sensitive read":
 					return &mcp.ElicitResult{Action: "decline"}, nil
+				case "cancel":
+					return &mcp.ElicitResult{Action: "cancel"}, nil
 				case "timeout":
 					<-ctx.Done()
 					return nil, ctx.Err()
@@ -151,22 +153,8 @@ func TestManagedConfirmBeforeCloud(t *testing.T) {
 				return &mcp.ElicitResult{Action: "accept", Content: map[string]any{"approve": true}}, nil
 			})
 			infra := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Header.Get("X-Confirm-Context") == "" || r.Header.Get("Authorization") == "" {
-					t.Error("missing confirmation credentials")
-				}
-				var binding struct{ OperationID, Digest string }
-				if r.Method != http.MethodPost || r.URL.Path != "/v1/confirmations/op/claim" ||
-					json.NewDecoder(r.Body).Decode(&binding) != nil || binding.OperationID != "op" || binding.Digest != digest {
-					t.Errorf("unexpected claim %s %s %+v", r.Method, r.URL.Path, binding)
-					w.WriteHeader(400)
-					return
-				}
-				record("claim")
-				if tc.name == "ambiguous claim" {
-					w.WriteHeader(503)
-					return
-				}
-				json.NewEncoder(w).Encode(map[string]any{"confirmationId": "cid", "operationId": "op", "effect": "EXECUTE", "digest": digest, "state": "CONFIRMED", "expiresAt": expiry})
+				t.Error("unexpected HTTP approval request")
+				w.WriteHeader(410)
 			}))
 			defer infra.Close()
 			var page atomic.Int32
@@ -227,11 +215,11 @@ func TestManagedConfirmBeforeCloud(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer strong.close()
-			if strong.feishu != nil || strong.redis != nil || strong.callback != nil {
+			if strong.redis != nil {
 				t.Fatal("managed static mode must not initialize legacy delivery")
 			}
 			audit := &fakeConfirmAuditor{}
-			strong.confirmer.(*feishuConfirmer).auditor = audit
+			strong.confirmer.(*elicitationConfirmer).auditor = audit
 			invoker, err := newVolcengineMCPInvoker(&Configure{Profiles: map[string]*Profile{"ambient": {Name: "ambient", Mode: ModeConsoleLogin}}}, "", "")
 			if err != nil {
 				t.Fatal(err)
@@ -370,7 +358,7 @@ func TestManagedScopeAndDeviceLogin(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer strong.close()
-	if strong.redis == nil || strong.store != nil || strong.feishu != nil || strong.callback != nil || strong.confirmer.(*feishuConfirmer).feishu != nil {
+	if strong.redis == nil {
 		t.Fatal("managed device login requires Redis but must not initialize legacy delivery")
 	}
 	t.Setenv("VOLCENGINE_MCP_DEVICE_KEY", "")
@@ -590,7 +578,7 @@ func checkManagedDiscoveryTools(t *testing.T, effect string) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	srv := mcp.NewServer(&mcp.Implementation{Name: "ve", Version: "1"}, nil)
-	reg := mcpServerRegistrar{managed: srv, client: o.confirmClient, allowed: requesterAllowlist(o.ConfirmAllowRequesters)}
+	reg := mcpServerRegistrar{sdkServer: srv, client: o.confirmClient, allowed: requesterAllowlist(o.ConfirmAllowRequesters)}
 	docs, search := &fakeDocsModule{}, &fakeAPISearchModule{}
 	registerMCPTools(reg, rootSupport, nil, docs, search, nil, "", "user_id")
 	st, ct := mcp.NewInMemoryTransports()
@@ -633,5 +621,119 @@ func checkManagedDiscoveryTools(t *testing.T, effect string) {
 	}
 	if docs.searchCalls != 1 || docs.fetchCalls != 1 || search.options.Limit != 3 {
 		t.Fatal("discovery modules were not invoked with signed arguments")
+	}
+}
+
+type policyInvoker struct{ *volcengineMCPInvoker }
+
+func (i policyInvoker) CallAPI(ctx context.Context, product, action, region string, params map[string]any) (map[string]any, error) {
+	err := i.enforceMCPSafety(ctx, testConfirmPolicy(), product, action, region, params)
+	return map[string]any{"ok": err == nil}, err
+}
+
+func TestStandaloneMCPApproval(t *testing.T) {
+	o := fullStrongConfirmOptions()
+	o.RedisAddr = ""
+	o.ConfirmAllowRequesters = []string{"alice"}
+	strong, err := newStrongConfirmRuntime(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer strong.close()
+	srv := mcp.NewServer(&mcp.Implementation{Name: "ve", Version: "1"}, nil)
+	inv := policyInvoker{&volcengineMCPInvoker{confirmer: strong.confirmer}}
+	registerMCPTools(mcpServerRegistrar{sdkServer: srv}, rootSupport, inv, nil, nil, nil, "identity_id", "open_id")
+	mux := http.NewServeMux()
+	mux.Handle("/mcp", mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, nil))
+	endpoint := httptest.NewServer(newMCPSecuredMux(mux, "http://127.0.0.1", "", "/mcp", o, nil, nil, ""))
+	defer endpoint.Close()
+	var forms atomic.Int32
+	client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, &mcp.ClientOptions{ElicitationHandler: func(_ context.Context, r *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+		if r.Params.Mode != "form" || !strings.Contains(r.Params.Message, "RunInstances") || !strings.Contains(r.Params.Message, "9007199254740993") {
+			t.Error("lost request details")
+		}
+		if forms.Add(1) == 1 {
+			return &mcp.ElicitResult{Action: "decline"}, nil
+		}
+		return &mcp.ElicitResult{Action: "accept", Content: map[string]any{"approve": true}}, nil
+	}})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	sess, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: endpoint.URL + "/mcp", HTTPClient: &http.Client{Transport: mcpHeaderRoundTripper{headers: map[string]string{"Authorization": "Bearer " + o.StaticToken}}}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	for _, tc := range []struct {
+		user, action string
+		ok           bool
+	}{
+		{"alice", "DescribeInstances", true}, {"alice", "DeleteInstance", false}, {"bob", "RunInstances", false}, {"alice", "RunInstances", false}, {"alice", "RunInstances", true},
+	} {
+		res, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: "call_api", Meta: mcp.Meta{"identity_id": tc.user, "feishu_open_id": "ou_" + tc.user}, Arguments: map[string]any{"service": "ecs", "api": tc.action, "region": "cn-beijing", "parameters": map[string]any{"Id": int64(9007199254740993)}, "yes": true}})
+		if err != nil || res.IsError == tc.ok {
+			t.Fatalf("%+v: result=%+v error=%v", tc, res, err)
+		}
+	}
+	if forms.Load() != 2 {
+		t.Fatal("unexpected approval count", forms.Load())
+	}
+}
+
+func TestLocalStdioMCPApproval(t *testing.T) {
+	var calls, prompts atomic.Int32
+	cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"ResponseMetadata":{"Action":"DescribeInstances","Service":"ecs","Region":"cn-beijing"},"Result":{"Instances":[]}}`)
+	}))
+	defer cloud.Close()
+	home := t.TempDir()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestMCPStdioRunScriptAndCancellation$")
+	cmd.Env = append(os.Environ(), "VOLCENGINE_MCP_SCRIPT_HELPER=1", "HOME="+home, "USERPROFILE="+home,
+		"VOLCENGINE_CLI_CONFIG_FILE="+home+"/missing.json", "VOLCENGINE_ACCESS_KEY=ak-stdio", "VOLCENGINE_SECRET_KEY=sk-stdio",
+		"VOLCENGINE_SESSION_TOKEN=", "VOLCENGINE_PROFILE=", "VOLCENGINE_REGION=cn-beijing", "VOLCENGINE_ENDPOINT="+cloud.URL,
+		scriptPythonEnvironment+"="+scriptTestPython(t), safety.EnvPolicyEnabled+"=true", safety.EnvPolicyRules+"=*:*="+string(safety.ActionConfirm), safety.EnvSkipConfirm+"=true")
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	client := mcp.NewClient(&mcp.Implementation{Name: "stdio", Version: "1"}, &mcp.ClientOptions{
+		ElicitationHandler: func(_ context.Context, r *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+			if r.Params.Mode != "form" {
+				t.Error("expected form")
+			}
+			if prompts.Add(1)%2 == 1 {
+				return &mcp.ElicitResult{Action: "decline"}, nil
+			}
+			return &mcp.ElicitResult{Action: "accept", Content: map[string]any{"approve": true}}, nil
+		},
+	})
+	sess, err := client.Connect(ctx, &mcp.CommandTransport{Command: cmd}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+		want int32
+	}{
+		{"call_api", map[string]any{"service": "ecs", "api": "DescribeInstances", "yes": true}, 1},
+		{"run_script", map[string]any{"code": "for i in range(2):\n    result = await call_api('ecs', 'DescribeInstances', {'MaxResults': 1})", "yes": true}, 2},
+	} {
+		for _, approve := range []bool{false, true} {
+			prior, asked := calls.Load(), prompts.Load()
+			res, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: tc.name, Arguments: tc.args})
+			want := prior
+			if approve {
+				want += tc.want
+			}
+			if err != nil || res.IsError == approve || calls.Load() != want || prompts.Load() != asked+1 {
+				if res != nil {
+					b, _ := json.Marshal(res.Content)
+					t.Log(string(b))
+				}
+				t.Fatalf("%s approve=%t result=%+v err=%v calls=%d prompts=%d", tc.name, approve, res, err, calls.Load(), prompts.Load())
+			}
+		}
 	}
 }
