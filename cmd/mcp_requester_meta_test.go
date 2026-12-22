@@ -148,3 +148,25 @@ func TestDualIdentityRequiresBothMetaFields(t *testing.T) {
 		t.Fatal("unsupported recipient type")
 	}
 }
+
+func TestGatewayScheduleIdentity(t *testing.T) {
+	ch := make(chan string, 10)
+	r := &recordingMCPRegistrar{}
+	registerMCPTools(r, rootSupport, ctxCapturingInvoker{requester: ch}, nil, nil, nil, "identity_id", "")
+	ctx := withMCPRequester(context.Background(), "header")
+	for _, id := range []any{nil, "", " alice", "alice ", 42, "system", "unattributed", "alice", "bob"} {
+		meta := map[string]any{"identity_id": id}
+		if id != "alice" {
+			meta["feishu_open_id"] = "ou_alice"
+		}
+		res, err := r.handlers["call_api"](ctx, &protocol.CallToolRequest{
+			Meta: meta, Arguments: map[string]any{"service": "emr", "api": "ListNodes"},
+		})
+		if err != nil || res.IsError == (id == "alice" || id == "bob") {
+			t.Fatalf("identity %v: %v %v", id, res, err)
+		}
+	}
+	if len(ch) != 2 || <-ch != "alice" || <-ch != "bob" {
+		t.Fatal("unexpected requester")
+	}
+}

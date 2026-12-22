@@ -144,7 +144,7 @@ func (i *volcengineMCPInvoker) CallAPI(ctx context.Context, serviceName, action,
 		}
 		// The signed operation covers the entire count. Each continuation
 		// uses the same login and signed filters, never a model-provided cursor.
-		return countInstances(ctx, parameters, func(page map[string]any) (*map[string]any, error) {
+		result, err := countInstances(ctx, parameters, func(page map[string]any) (*map[string]any, error) {
 			if i.deviceLogin != nil && page["NextToken"] != nil {
 				if grant.LoginID == "" {
 					return nil, errDeviceExpired
@@ -160,10 +160,17 @@ func (i *volcengineMCPInvoker) CallAPI(ctx context.Context, serviceName, action,
 			}
 			return callAPIWithClientContext(ctx, client.sdk, serviceName, action, page, false)
 		})
+		if err == nil && grant != nil {
+			i.deviceLogin.recordUse(ctx, grant)
+		}
+		return result, err
 	}
 	output, err := callAPIWithClientContext(ctx, client.sdk, serviceName, action, parameters, false)
 	if err != nil {
 		return nil, formatActionError(err)
+	}
+	if grant != nil {
+		i.deviceLogin.recordUse(ctx, grant)
 	}
 	if output == nil {
 		return map[string]interface{}{}, nil

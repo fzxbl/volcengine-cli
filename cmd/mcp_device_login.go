@@ -27,6 +27,7 @@ type mcpDeviceLogin struct {
 	console      *ConsoleOAuthClient
 	managed      *confirmclient.Client
 	identityType string
+	maxAge       time.Duration
 }
 
 // Only the encrypted Redis value contains refresh material. Device codes
@@ -36,17 +37,20 @@ type deviceGrant struct {
 	STS             *STSCredentials
 	LoginID         string
 	SessionExpires  time.Time
-	RefreshToken    string `json:",omitempty"`
+	MaxExpires      time.Time // Immutable ceiling from first login. Zero on older grants.
+	cacheKey        string    // Derived locally, never loaded from Redis.
+	RefreshToken    string    `json:",omitempty"`
 	RefreshingUntil time.Time
 }
 
 const (
-	deviceSessionLifetime = 12 * time.Hour
+	deviceSessionLifetime = 24 * time.Hour
+	defaultDeviceMaxAge   = 7 * deviceSessionLifetime
 	deviceRefreshAhead    = 30 * time.Second
 )
 
 // An omitted refresh_token keeps the previous one. A rotated token replaces it.
-// Neither the STS lifetime nor a refresh may extend the original deadline.
+// Refresh alone does not count as use. Only a successful API call can renew the session.
 func (g *deviceGrant) setCredentials(resp *ConsoleTokenResponse, issued time.Time) error {
 	sts, err := ParseSTSCredentials(resp.AccessToken)
 	if err != nil || resp.ExpiresIn <= 0 {
@@ -78,6 +82,14 @@ func newMCPDeviceLogin(o mcpCommandOptions, runtime *strongConfirmRuntime) (*mcp
 	if o.Transport != mcpTransportStreamableHTTP || o.Profile != "" {
 		return nil, errors.New("--user-device-login requires streamable-http and no explicit profile")
 	}
+	maxAge := defaultDeviceMaxAge
+	if v, ok := os.LookupEnv("VOLCENGINE_MCP_DEVICE_MAX_AGE"); ok {
+		var err error
+		maxAge, err = time.ParseDuration(v)
+		if err != nil || maxAge < deviceSessionLifetime {
+			return nil, errors.New("VOLCENGINE_MCP_DEVICE_MAX_AGE must be a duration of at least 24h")
+		}
+	}
 	key, err := base64.StdEncoding.DecodeString(os.Getenv("VOLCENGINE_MCP_DEVICE_KEY"))
 	if err != nil || len(key) != 32 {
 		return nil, errors.New("VOLCENGINE_MCP_DEVICE_KEY must be 32 bytes encoded as base64")
@@ -93,6 +105,9 @@ func newMCPDeviceLogin(o mcpCommandOptions, runtime *strongConfirmRuntime) (*mcp
 	prefix := strings.TrimSuffix(o.RedisKeyPrefix, ":") + ":device:"
 	if o.confirmClient != nil {
 		prefix += "a2a:v1:"
+	} else if o.RequesterMetaKey == "identity_id" && o.FeishuIdentityType == "" {
+		// Never reuse a legacy recipient-bound or header-derived grant.
+		prefix += "identity:v1:" + o.FeishuAppID + ":"
 	} else {
 		prefix += "v1:" + o.FeishuAppID + ":"
 	}
@@ -104,6 +119,7 @@ func newMCPDeviceLogin(o mcpCommandOptions, runtime *strongConfirmRuntime) (*mcp
 		aead:         aead,
 		console:      NewConsoleOAuthClient(nil),
 		identityType: o.FeishuIdentityType,
+		maxAge:       maxAge,
 	}, nil
 }
 
@@ -173,6 +189,14 @@ func (d *mcpDeviceLogin) resolveGrant(ctx context.Context, id, pinnedLogin strin
 		binding = string(data)
 	}
 	key := fmt.Sprintf("%s%x", d.prefix, sha256.Sum256([]byte(binding)))
+	grant, err := d.resolveKey(ctx, key, pinnedLogin)
+	if err == nil {
+		grant.cacheKey = key
+	}
+	return grant, err
+}
+
+func (d *mcpDeviceLogin) resolveKey(ctx context.Context, key, pinnedLogin string) (*deviceGrant, error) {
 	for {
 		raw, g, err := d.readGrant(ctx, key)
 		if err != nil {
@@ -205,6 +229,41 @@ func (d *mcpDeviceLogin) resolveGrant(ctx context.Context, id, pinnedLogin strin
 			continue // rejected refresh token was removed under CAS
 		}
 		return grant, err
+	}
+}
+
+// Renew only the login used by a completed operation. Re-read under CAS so
+// an older call cannot roll back rotated tokens or revive a replaced login.
+// A cache error after a successful write must never cause a cloud retry.
+func (d *mcpDeviceLogin) recordUse(ctx context.Context, used *deviceGrant) {
+	if used == nil || used.cacheKey == "" || used.LoginID == "" || used.MaxExpires.IsZero() || used.RefreshToken == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	usedAt := time.Now()
+	for {
+		raw, g, err := d.readGrant(ctx, used.cacheKey)
+		if err != nil || g.LoginID != used.LoginID || g.RefreshToken == "" ||
+			g.MaxExpires.IsZero() || !time.Now().Before(g.SessionExpires) {
+			return
+		}
+		next := usedAt.Add(deviceSessionLifetime)
+		if next.After(g.MaxExpires) {
+			next = g.MaxExpires
+		}
+		if !next.After(g.SessionExpires) {
+			return
+		}
+		if !time.Now().Before(g.RefreshingUntil) {
+			g.SessionExpires = next
+			if _, err = d.saveGrant(ctx, used.cacheKey, raw, &g); err != errDeviceBusy {
+				return
+			}
+		}
+		if sleepWithContext(ctx, 50*time.Millisecond) != nil {
+			return
+		}
 	}
 }
 
@@ -426,7 +485,7 @@ func (d *mcpDeviceLogin) pollDeviceGrant(ctx context.Context, code string, poll 
 			next = time.Now().Add(poll.interval)
 			continue
 		}
-		var grant deviceGrant
+		grant := deviceGrant{MaxExpires: now.Add(d.maxAge)}
 		if err := grant.setCredentials(resp, now); err != nil {
 			return nil, err
 		}

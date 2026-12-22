@@ -179,7 +179,7 @@ func TestMCPDeviceLoginIsolation(t *testing.T) {
 		t.Fatal(keys)
 	}
 	for _, key := range keys {
-		if ttl := mr.TTL(key); ttl > 12*time.Hour || ttl < 12*time.Hour-10*time.Second {
+		if ttl := mr.TTL(key); ttl > 24*time.Hour || ttl < 24*time.Hour-10*time.Second {
 			t.Fatalf("initial session TTL: %v", ttl)
 		}
 	}
@@ -192,7 +192,7 @@ func TestMCPDeviceLoginIsolation(t *testing.T) {
 	if err1, err2 := call(a, "alice"), call(b, "bob"); err1 != errDeviceStore && err2 != errDeviceStore {
 		t.Fatal("accepted a copied grant")
 	}
-	mr.FastForward(12 * time.Hour)
+	mr.FastForward(24 * time.Hour)
 	if mr.Exists(keys[0]) || mr.Exists(keys[1]) {
 		t.Fatal("credentials persisted beyond login window")
 	}
@@ -253,9 +253,9 @@ func TestDeviceGrantLifetimes(t *testing.T) {
 		seconds               int
 		accessTTL, sessionTTL time.Duration
 	}{
-		{"with refresh", "rt", 900, 15 * time.Minute, 12 * time.Hour},
+		{"with refresh", "rt", 900, 15 * time.Minute, 24 * time.Hour},
 		{"STS only", "", 900, 15 * time.Minute, 15 * time.Minute},
-		{"long STS", "rt", 86400, 12 * time.Hour, 12 * time.Hour},
+		{"long STS", "rt", 86400, 24 * time.Hour, 24 * time.Hour},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var g deviceGrant
@@ -267,16 +267,16 @@ func TestDeviceGrantLifetimes(t *testing.T) {
 	}
 }
 
-func TestDeviceGrantDeadlineDoesNotSlide(t *testing.T) {
+func TestRefreshAloneDoesNotExtendSession(t *testing.T) {
 	issued := time.Now()
 	access, _ := json.Marshal(STSCredentials{AccessKeyID: "ak", SecretAccessKey: "sk", SessionToken: "sts"})
 	resp := &ConsoleTokenResponse{AccessToken: string(access), ExpiresIn: 900, RefreshToken: "rt"}
 	var g deviceGrant
-	for _, offset := range []time.Duration{0, 51 * time.Minute, 12*time.Hour - time.Minute} {
+	for _, offset := range []time.Duration{0, 51 * time.Minute, 24*time.Hour - time.Minute} {
 		if err := g.setCredentials(resp, issued.Add(offset)); err != nil {
 			t.Fatal(err)
 		}
-		if !g.SessionExpires.Equal(issued.Add(12 * time.Hour)) {
+		if !g.SessionExpires.Equal(issued.Add(24 * time.Hour)) {
 			t.Fatal("refresh moved deadline")
 		}
 	}
@@ -284,7 +284,7 @@ func TestDeviceGrantDeadlineDoesNotSlide(t *testing.T) {
 		t.Fatal("last STS outlives the login")
 	}
 	if err := g.setCredentials(resp, g.SessionExpires); err == nil {
-		t.Fatal("refresh accepted at 12-hour cutoff")
+		t.Fatal("refresh accepted at 24-hour cutoff")
 	}
 }
 
@@ -349,7 +349,7 @@ func TestMCPDeviceLoginRefresh(t *testing.T) {
 	ctx = context.WithValue(ctx, mcpRequestMetadataContextKey{}, mcpRequestMetadata{Recipient: "ou_alice"})
 	key := fmt.Sprintf("%s%x", a.prefix, sha256.Sum256([]byte(`["alice","open_id","ou_alice"]`)))
 	// A second session arrives 51 minutes after the initial 15-minute STS.
-	const remaining = 12*time.Hour - 51*time.Minute
+	const remaining = 24*time.Hour - 51*time.Minute
 	until := time.Now().Add(remaining)
 	g := deviceGrant{LoginID: "login-a", SessionExpires: until, STS: &STSCredentials{AccessKeyID: "old"}, RefreshToken: "original-refresh"}
 	mr.Set(key, "seed")
@@ -762,5 +762,94 @@ func TestManagedDeviceLoginURL(t *testing.T) {
 	}
 	if link, err := deviceLoginURL(base+"?user_code=old", "new", true); err != nil || link != base+"?user_code=new" {
 		t.Fatal("expected the authoritative user code")
+	}
+}
+
+func TestScheduledCallReusesOnlyCreatorGrant(t *testing.T) {
+	t.Setenv("VOLCENGINE_MCP_DEVICE_KEY", base64.StdEncoding.EncodeToString(make([]byte, 32)))
+	mr := miniredis.RunT(t)
+	db := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	defer db.Close()
+	opts := mcpCommandOptions{Transport: mcpTransportStreamableHTTP, RequesterMetaKey: "identity_id"}
+	login, err := newMCPDeviceLogin(opts, &strongConfirmRuntime{redis: db})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := fmt.Sprintf("%s%x", login.prefix, sha256.Sum256([]byte("alice")))
+	mr.Set(key, "seed")
+	ctx := t.Context()
+	grant := deviceGrant{LoginID: "login", Expires: time.Now().Add(time.Hour), SessionExpires: time.Now().Add(time.Hour), STS: &STSCredentials{AccessKeyID: "test"}}
+	if _, err := login.saveGrant(ctx, key, "seed", &grant); err != nil {
+		t.Fatal(err)
+	}
+	for _, recipient := range []string{"", "ou_other"} {
+		c := context.WithValue(ctx, mcpRequestMetadataContextKey{}, mcpRequestMetadata{Recipient: recipient})
+		if g, err := login.authorize(c, "alice"); err != nil || g.LoginID != grant.LoginID {
+			t.Fatalf("creator grant lost: %v", err)
+		}
+	}
+	if _, err := login.resolveGrant(ctx, "bob", grant.LoginID); err != errDeviceExpired {
+		t.Fatal("grant crossed identities")
+	}
+}
+
+func TestDeviceGrantSlidingUse(t *testing.T) {
+	t.Setenv("VOLCENGINE_MCP_DEVICE_KEY", base64.StdEncoding.EncodeToString(make([]byte, 32)))
+	mr := miniredis.RunT(t)
+	db := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	defer db.Close()
+	opts := mcpCommandOptions{Transport: mcpTransportStreamableHTTP, RequesterMetaKey: "identity_id"}
+	for _, v := range []string{"", "-1h", "23h", "oops", "48h"} {
+		t.Setenv("VOLCENGINE_MCP_DEVICE_MAX_AGE", v)
+		d, err := newMCPDeviceLogin(opts, &strongConfirmRuntime{redis: db})
+		if (v == "48h") != (err == nil) || err == nil && d.maxAge != 48*time.Hour {
+			t.Fatalf("invalid max age handling for %q", v)
+		}
+	}
+	d, err := newMCPDeviceLogin(opts, &strongConfirmRuntime{redis: db})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	now := time.Now()
+	for _, tc := range []struct {
+		name      string
+		cap, want time.Duration
+	}{
+		{"active", 40 * time.Hour, 24 * time.Hour},
+		{"at limit", 4 * time.Hour, 4 * time.Hour},
+		{"legacy", 0, time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const key = "test"
+			g := deviceGrant{LoginID: "alice", cacheKey: key, SessionExpires: now.Add(time.Hour),
+				RefreshToken: "new-token", Expires: now.Add(10 * time.Minute), STS: &STSCredentials{AccessKeyID: "test"}}
+			if tc.cap > 0 {
+				g.MaxExpires = now.Add(tc.cap)
+			}
+			mr.Set(key, "seed")
+			if _, err := d.saveGrant(ctx, key, "seed", &g); err != nil {
+				t.Fatal(err)
+			}
+			stale := g
+			stale.LoginID = "previous"
+			d.recordUse(ctx, &stale)
+			if mr.TTL(key) > time.Hour {
+				t.Fatal("extended another login")
+			}
+			g.RefreshToken = "old-token"
+			d.recordUse(ctx, &g)
+			_, got, err := d.readGrant(ctx, key)
+			if err != nil || got.RefreshToken != "new-token" || !got.Expires.Equal(g.Expires) || !got.MaxExpires.Equal(g.MaxExpires) ||
+				mr.TTL(key) < tc.want-time.Second || mr.TTL(key) > tc.want ||
+				got.SessionExpires.Sub(now) < tc.want || got.SessionExpires.Sub(now) > tc.want+time.Second {
+				t.Fatalf("unexpected renewal: ttl=%v err=%v", mr.TTL(key), err)
+			}
+			mr.FastForward(tc.want)
+			d.recordUse(ctx, &g)
+			if mr.Exists(key) {
+				t.Fatal("revived expired login")
+			}
+		})
 	}
 }

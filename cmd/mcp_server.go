@@ -351,6 +351,12 @@ func registerMCPTools(registrar mcpToolRegistrar, support *RootSupport, invoker 
 			return mcpErrorResult(err), nil
 		}
 		requester, _ := request.Meta[requesterMetaKey].(string)
+		// The gateway authenticates a principal per call, including scheduled
+		// turns. Never substitute a header or a shared runtime placeholder.
+		if requesterMetaKey == "identity_id" && mcpRequestMetadataFromContext(ctx).delegation == nil &&
+			(!validTrustedID(requester) || requester == "system" || requester == "unattributed" || strings.ContainsRune(requester, 0)) {
+			return mcpErrorResult(fmt.Errorf("trusted identity_id required")), nil
+		}
 		if identityType != "" && mcpRequestMetadataFromContext(ctx).delegation == nil {
 			recipient, _ := request.Meta["feishu_"+identityType].(string)
 			if !validTrustedID(requester) || !validTrustedID(recipient) {

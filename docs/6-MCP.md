@@ -367,11 +367,13 @@ For per-user login, add `--user-device-login` and set `VOLCENGINE_MCP_FEISHU_IDE
 
 The tool requests login with an MCP `elicitation/create` in `url` mode. The entry application presents the link privately. The link, device code and tokens stay out of model input. Once the user agrees to open the link, the tool polls Volcano Engine at the provider's required interval. Credentials are usable only after the browser authorization and token exchange succeed. The login deadline is the earliest of five minutes, device code expiry, delegation expiry and the request deadline. Rejection, cancellation, timeout or failed delivery blocks the call. Writes still require separate approval.
 
-Redis stores AES-256-GCM encrypted grants scoped to the prefix, issuer, target agent, service, Feishu tenant and user. The same user may reuse a grant across entry apps within that scope for at most 12 hours. Refreshing credentials never extends this deadline. The managed cache is separate, so users must authorize once after migration.
+Redis stores AES-256-GCM encrypted grants scoped to the prefix, issuer, target agent, service, Feishu tenant and user. The same user may reuse a grant across entry apps within that scope for 24 hours after login or the last successful cloud API call, up to `VOLCENGINE_MCP_DEVICE_MAX_AGE` from login (default `168h`, minimum `24h`). A refresh alone does not extend the window. These limits also apply to standalone device login. Upstream revocation or expiration can require an earlier login. The managed cache is separate, so users must authorize once after migration.
 
 Unset `MCP_CONFIRM_CONFIG` to retain standalone mode. Empty or invalid configuration fails at startup. Standalone instances reject delegated calls.
 
 In standalone mode, `VOLCENGINE_MCP_TOKEN` enables gateway authentication and MCP form approval. A model-supplied `yes` cannot authorize these calls. Device login requires URL elicitation, Redis and the shared device key. The CLI uses the same session for login and operation approval.
+
+For standalone gateways set `VOLCENGINE_MCP_REQUESTER_META_KEY=identity_id` and unset `VOLCENGINE_MCP_FEISHU_IDENTITY_TYPE`. Overwrite the identity on every call with the verified user or schedule creator. Grants are shared across sessions by that ID within the deployment. The new cache requires a fresh login. Login and operation approvals still require an interactive MCP client. Explicit Feishu identity types retain dual binding for existing installations.
 
 ---
 

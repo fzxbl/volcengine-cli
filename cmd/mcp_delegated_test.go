@@ -642,7 +642,7 @@ func TestStandaloneMCPApproval(t *testing.T) {
 	defer strong.close()
 	srv := mcp.NewServer(&mcp.Implementation{Name: "ve", Version: "1"}, nil)
 	inv := policyInvoker{&volcengineMCPInvoker{confirmer: strong.confirmer}}
-	registerMCPTools(mcpServerRegistrar{sdkServer: srv}, rootSupport, inv, nil, nil, nil, "identity_id", "open_id")
+	registerMCPTools(mcpServerRegistrar{sdkServer: srv}, rootSupport, inv, nil, nil, nil, "identity_id", "")
 	mux := http.NewServeMux()
 	mux.Handle("/mcp", mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, nil))
 	endpoint := httptest.NewServer(newMCPSecuredMux(mux, "http://127.0.0.1", "", "/mcp", o, nil, nil, ""))
@@ -670,7 +670,7 @@ func TestStandaloneMCPApproval(t *testing.T) {
 	}{
 		{"alice", "DescribeInstances", true}, {"alice", "DeleteInstance", false}, {"bob", "RunInstances", false}, {"alice", "RunInstances", false}, {"alice", "RunInstances", true},
 	} {
-		res, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: "call_api", Meta: mcp.Meta{"identity_id": tc.user, "feishu_open_id": "ou_" + tc.user}, Arguments: map[string]any{"service": "ecs", "api": tc.action, "region": "cn-beijing", "parameters": map[string]any{"Id": int64(9007199254740993)}, "yes": true}})
+		res, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: "call_api", Meta: mcp.Meta{"identity_id": tc.user}, Arguments: map[string]any{"service": "ecs", "api": tc.action, "region": "cn-beijing", "parameters": map[string]any{"Id": int64(9007199254740993)}, "yes": true}})
 		if err != nil || res.IsError == tc.ok {
 			t.Fatalf("%+v: result=%+v error=%v", tc, res, err)
 		}
