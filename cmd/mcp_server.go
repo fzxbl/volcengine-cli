@@ -253,13 +253,37 @@ func newMCPAPISearchResult(result apisearch.SearchResult) mcpAPISearchResult {
 	return compact
 }
 
-// registerMCPTools registers the MCP tools. scriptRunner is nil unless
-// trusted local script execution was explicitly enabled.
-func registerMCPTools(registrar mcpToolRegistrar, support *RootSupport, invoker mcpAPIInvoker, docsModule mcpDocsModule, searchModule mcpAPISearchModule, scriptRunner mcpScriptRunner, requesterMetaKey, identityType string) {
+// Use exactly the same identity resolution for authorization and execution.
+func withMCPCaller(ctx context.Context, meta map[string]any, requesterMetaKey, identityType string) (context.Context, error) {
 	requesterMetaKey = strings.TrimSpace(requesterMetaKey)
 	if requesterMetaKey == "" {
 		requesterMetaKey = defaultMCPRequesterMetaKey
 	}
+	requester, _ := meta[requesterMetaKey].(string)
+	// The gateway authenticates a principal per call, including scheduled
+	// turns. Never substitute a header or a shared runtime placeholder.
+	if requesterMetaKey == "identity_id" && mcpRequestMetadataFromContext(ctx).delegation == nil &&
+		(!validTrustedID(requester) || requester == "system" || requester == "unattributed" || strings.ContainsRune(requester, 0)) {
+		return ctx, fmt.Errorf("trusted identity_id required")
+	}
+	if identityType != "" && mcpRequestMetadataFromContext(ctx).delegation == nil {
+		recipient, _ := meta["feishu_"+identityType].(string)
+		if !validTrustedID(requester) || !validTrustedID(recipient) {
+			return ctx, fmt.Errorf("trusted business and Feishu identities required")
+		}
+		metadata := mcpRequestMetadataFromContext(ctx)
+		metadata.Requester, metadata.Recipient = requester, recipient
+		ctx = context.WithValue(ctx, mcpRequestMetadataContextKey{}, metadata)
+	} else if requester = strings.TrimSpace(requester); validTrustedID(requester) {
+		// Legacy mode also supports header-derived requester identity.
+		ctx = withMCPRequester(ctx, requester)
+	}
+	return ctx, nil
+}
+
+// registerMCPTools registers the MCP tools. scriptRunner is nil unless
+// trusted local script execution was explicitly enabled.
+func registerMCPTools(registrar mcpToolRegistrar, support *RootSupport, invoker mcpAPIInvoker, docsModule mcpDocsModule, searchModule mcpAPISearchModule, scriptRunner mcpScriptRunner, requesterMetaKey, identityType string) {
 	searchAPITool := protocol.NewToolWithRawSchema("search_api", "Start API discovery here. Searches the official public Volcano Engine API catalog (no credentials needed) and returns, per result, only action, service, version, FullContent and score as published by the catalog. Get the parameters this CLI sends with get_api_parameters; call_api uses the CLI's built-in version of the service. Use NextOffset as offset for more results. If the search fails or finds nothing useful, fall back to list_services and list_apis.", json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","description":"Keywords or a natural-language task.","minLength":1,"maxLength":1000},"limit":{"type":"integer","description":"Page size.","minimum":1,"maximum":50,"default":10},"offset":{"type":"integer","description":"Number of records to skip; use NextOffset from the previous page.","minimum":0,"default":0}},"required":["query"],"additionalProperties":false}`))
 	searchAPITool.Annotations = mcpExternalReadOnlyToolAnnotations("按关键词搜索火山引擎公开 API 目录，查找服务和操作名")
 	registrar.RegisterTool(searchAPITool, func(ctx context.Context, request *protocol.CallToolRequest) (*protocol.CallToolResult, error) {
@@ -350,24 +374,9 @@ func registerMCPTools(registrar mcpToolRegistrar, support *RootSupport, invoker 
 		if err != nil {
 			return mcpErrorResult(err), nil
 		}
-		requester, _ := request.Meta[requesterMetaKey].(string)
-		// The gateway authenticates a principal per call, including scheduled
-		// turns. Never substitute a header or a shared runtime placeholder.
-		if requesterMetaKey == "identity_id" && mcpRequestMetadataFromContext(ctx).delegation == nil &&
-			(!validTrustedID(requester) || requester == "system" || requester == "unattributed" || strings.ContainsRune(requester, 0)) {
-			return mcpErrorResult(fmt.Errorf("trusted identity_id required")), nil
-		}
-		if identityType != "" && mcpRequestMetadataFromContext(ctx).delegation == nil {
-			recipient, _ := request.Meta["feishu_"+identityType].(string)
-			if !validTrustedID(requester) || !validTrustedID(recipient) {
-				return mcpErrorResult(fmt.Errorf("trusted business and Feishu identities required")), nil
-			}
-			metadata := mcpRequestMetadataFromContext(ctx)
-			metadata.Requester, metadata.Recipient = requester, recipient
-			ctx = context.WithValue(ctx, mcpRequestMetadataContextKey{}, metadata)
-		} else if requester = strings.TrimSpace(requester); validTrustedID(requester) {
-			// Legacy mode also supports header-derived requester identity.
-			ctx = withMCPRequester(ctx, requester)
+		ctx, err = withMCPCaller(ctx, request.Meta, requesterMetaKey, identityType)
+		if err != nil {
+			return mcpErrorResult(err), nil
 		}
 		if purpose := mcpPurposeFromMeta(request.Meta); purpose != "" {
 			ctx = withMCPPurpose(ctx, purpose)

@@ -371,7 +371,11 @@ ve mcp --transport streamable-http
 
 ## 独立模式下的多用户设备登录
 
-设置 `VOLCENGINE_MCP_TOKEN` 即启用可信网关和 MCP 会话确认。调用方须支持表单。需要用户设备登录时使用 `ve mcp --transport streamable-http --user-device-login`，配置 Redis 和设备密钥。只有设备登录依赖 Redis。
+设置 `VOLCENGINE_MCP_TOKEN` 即启用可信网关和 MCP 会话确认。调用方须支持表单。需要用户设备登录时使用 `ve mcp --transport streamable-http --user-device-login`，配置 Redis 和设备密钥。设备登录必须配置 Redis。
+
+用户明确要求自主执行时，可调用 `request_authorization`，传入 `{"scope":"tools","tools":[{"name":"call_api","purpose":"调整实例规格"}]}`。用户通过 MCP 表单选择 1 天、7 天或 1 个月。**授权覆盖所有允许调用的 API，包括跨地域、跨资源的写操作。** 用途说明不限制实际参数。用 `{"scope":"global"}` 授权当前服务的所有工具，用 `{"scope":"revoke"}` 撤销。每次更改都需本人确认，新授权会替换旧授权。
+
+同一用户的会话和定时任务可复用授权。配置 `VOLCENGINE_MCP_REDIS_ADDR` 后各副本共享授权，未配置时仅在当前进程内有效。读取失败时恢复逐次确认。云登录、白名单和禁止规则仍然生效。受管 A2A 调用和携带单次请求凭证的调用不使用此授权。
 
 **信任边界**：静态 token 认证网关。仅允许可信网关持有它，通过安全链路接入。网关必须验证最终用户，并覆盖每次 tools/call 的 `_meta` 发起人字段（默认 `volcengine.com/requester`，可用 `VOLCENGINE_MCP_REQUESTER_META_KEY` 修改），填入已核实的用户 ID。共享 token 的持有者可指定任意白名单身份。此模式关闭 requester 请求头回退，忽略请求头云凭证、本机 profile 和默认凭证链。
 
@@ -383,7 +387,7 @@ ve mcp --transport streamable-http
 
 - STS 有效期由火山返回的 `expires_in` 决定。距到期 30 秒以内或已到期时，下次调用会按需刷新。同一用户跨副本并发刷新时，其他请求等待并复用结果。刷新令牌轮换后保存新值，刷新本身不会延长授权期限。
 - 达到任一时间上限或火山明确拒绝刷新令牌时，需要重新完成设备授权。没有刷新令牌的授权（包括旧版缓存）只复用到 STS 到期。临时网络故障会阻止本次调用，并保留授权供下次重试。Redis 或解密失败时阻止调用。
-- 写操作审批仍逐次执行。审批期间 STS 到期时，只允许刷新原登录的凭证。如果授权已过期或被另一登录取代，需要重新发起调用和审批。
+- 没有有效的限时授权时，写操作仍须逐次审批。审批期间 STS 到期时，只允许刷新原登录的凭证。如果授权已过期或被另一登录取代，需要重新发起调用和审批。
 
 独立部署建议设置 `VOLCENGINE_MCP_REQUESTER_META_KEY=identity_id` 并移除 `VOLCENGINE_MCP_FEISHU_IDENTITY_TYPE`。网关逐次写入可信的业务账号，定时任务使用核实过的创建者。相同账号可在同一部署内复用设备授权。切换后首次调用需要重新登录，旧缓存不会迁移。登录和逐次确认仍通过当前 MCP 会话完成。缺少交互通道时无法完成新的授权或确认。
 

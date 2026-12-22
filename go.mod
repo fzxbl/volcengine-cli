@@ -6,7 +6,7 @@ require (
 	github.com/ThinkInAIXYZ/go-mcp v0.2.29
 	github.com/alicebob/miniredis/v2 v2.30.5
 	github.com/chzyer/readline v0.0.0-20180603132655-2972be24d48e
-	github.com/fzxbl/mcp-toolify v0.17.0
+	github.com/fzxbl/mcp-toolify v0.19.0
 	github.com/golang-jwt/jwt/v5 v5.3.1
 	github.com/google/uuid v1.6.0
 	github.com/jmespath/go-jmespath v0.4.0
@@ -44,4 +44,4 @@ require (
 	gopkg.in/yaml.v2 v2.2.8 // indirect
 )
 
-replace github.com/fzxbl/mcp-toolify v0.17.0 => ./third_party/mcp-toolify
+replace github.com/fzxbl/mcp-toolify v0.19.0 => ./third_party/mcp-toolify

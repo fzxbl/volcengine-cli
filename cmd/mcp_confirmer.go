@@ -41,10 +41,12 @@ func paramsSummary(params map[string]interface{}) string {
 }
 
 type elicitationConfirmer struct {
-	managed bool
-	auditor confirmAuditor
-	timeout time.Duration
-	replica string
+	authorizations     *confirmclient.Authorizations
+	authorizationScope string
+	managed            bool
+	auditor            confirmAuditor
+	timeout            time.Duration
+	replica            string
 	// allowlist restricts who may request a confirmation. nil disables it;
 	// a non-nil set (possibly empty) rejects requesters outside it before elicitation.
 	allowlist map[string]struct{}
@@ -111,6 +113,9 @@ func (c *elicitationConfirmer) Confirm(ctx context.Context, op confirmOperation)
 		}
 		ev.Token = d.OperationID()
 		err = d.Confirm(ctx, c.timeout)
+	} else if meta := mcpRequestMetadataFromContext(ctx); meta.delegation == nil && meta.Credentials == nil &&
+		c.authorizations.Allows(ctx, c.authorizationScope+meta.Recipient, op.Requester, "call_api") {
+		ev.EnforcedBy = "authorization"
 	} else {
 		msg := fmt.Sprintf("火山引擎 %s / %s · %s\n参数 %s\n调用目的（模型自述）%s", op.Product, op.Action, op.Region, paramsSummary(op.Params), op.Purpose)
 		err = confirmclient.RequestApproval(ctx, c.timeout, msg)

@@ -373,6 +373,10 @@ Unset `MCP_CONFIRM_CONFIG` to retain standalone mode. Empty or invalid configura
 
 In standalone mode, `VOLCENGINE_MCP_TOKEN` enables gateway authentication and MCP form approval. A model-supplied `yes` cannot authorize these calls. Device login requires URL elicitation, Redis and the shared device key. The CLI uses the same session for login and operation approval.
 
+When the user explicitly requests autonomous execution, call `request_authorization` with `{"scope":"tools","tools":[{"name":"call_api","purpose":"Resize instances"}]}`. The user chooses 1 day, 7 days or 1 calendar month in the MCP form. **Approval covers all allowed API calls, including writes across regions and resources.** The purpose is informational. Use `{"scope":"global"}` for the whole service or `{"scope":"revoke"}` to revoke. Each change requires a new form and replaces the previous grant.
+
+The same requester can reuse approval across sessions and scheduled calls. Configure `VOLCENGINE_MCP_REDIS_ADDR` to share approvals across replicas. Without Redis they expire on process exit. Failed lookups restore individual confirmation. Login, allowlists and deny rules still apply. Managed A2A calls and requests with per-request credentials cannot use this approval.
+
 For standalone gateways set `VOLCENGINE_MCP_REQUESTER_META_KEY=identity_id` and unset `VOLCENGINE_MCP_FEISHU_IDENTITY_TYPE`. Overwrite the identity on every call with the verified user or schedule creator. Grants are shared across sessions by that ID within the deployment. The new cache requires a fresh login. Login and operation approvals still require an interactive MCP client. Explicit Feishu identity types retain dual binding for existing installations.
 
 ---

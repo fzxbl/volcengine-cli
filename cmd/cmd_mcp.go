@@ -212,11 +212,11 @@ func newMCPCommand() *cobra.Command {
 	command.Flags().StringVar(&options.FeishuAppID, "feishu-app-id", "", tr("App namespace for cached device grants"))
 	command.Flags().StringVar(&options.RequesterHeader, "requester-header", defaultMCPRequesterHeader, tr("HTTP header carrying the requester identity"))
 	command.Flags().StringVar(&options.RequesterMetaKey, "requester-meta-key", defaultMCPRequesterMetaKey, tr("tools/call _meta key carrying the requester identity (takes precedence over the header)"))
-	command.Flags().StringVar(&options.RedisAddr, "redis-addr", "", tr("Redis address for cached device grants"))
+	command.Flags().StringVar(&options.RedisAddr, "redis-addr", "", tr("Redis address for device login and shared tool authorizations"))
 	command.Flags().StringVar(&options.RedisPassword, "redis-password", "", tr("Redis password (prefer VOLCENGINE_MCP_REDIS_PASSWORD)"))
 	command.Flags().IntVar(&options.RedisDB, "redis-db", 0, tr("Redis database number"))
 	command.Flags().StringVar(&options.RedisKeyPrefix, "redis-key-prefix", "", tr("Redis key prefix"))
-	command.Flags().StringVar(&options.RedisUsername, "redis-username", "", tr("Redis username (ACL account) for cached device grants"))
+	command.Flags().StringVar(&options.RedisUsername, "redis-username", "", tr("Redis username (ACL account)"))
 	command.Flags().DurationVar(&options.ConfirmTimeout, "confirm-timeout", defaultMCPConfirmTimeout, tr("How long to wait for a confirmation"))
 	command.Flags().StringVar(&options.confirmAllowRequestersFlag, "confirm-allow-requesters", "", tr("Requester IDs allowed to request confirmation (comma-separated; empty rejects all)"))
 	command.SetUsageTemplate(mcpUsageTemplate())
@@ -234,10 +234,11 @@ func mcpUsageTemplate() string {
 
 // mcpToolDependencies are optional tool backends.
 type mcpToolDependencies struct {
-	allowed       map[string]struct{}
-	confirmClient *confirmclient.Client
-	search        mcpAPISearchModule
-	scriptRunner  mcpScriptRunner
+	authorizations *confirmclient.Authorizations
+	allowed        map[string]struct{}
+	confirmClient  *confirmclient.Client
+	search         mcpAPISearchModule
+	scriptRunner   mcpScriptRunner
 
 	// requesterMetaKey is the tools/call _meta key holding the requester.
 	requesterMetaKey   string
@@ -272,6 +273,7 @@ func runMCP(parent context.Context, options mcpCommandOptions) error {
 			}
 		}
 		invoker.confirmer = strong.confirmer
+		dependencies.authorizations = strong.authorizations
 	}
 	if options.Transport == mcpTransportStdio {
 		return runMCPStdio(invoker, dependencies)
@@ -339,6 +341,9 @@ func newMCPServer(invoker mcpAPIInvoker, deps mcpToolDependencies) *mcp.Server {
 		opts.SupportedProtocolVersions = append(opts.SupportedProtocolVersions, "2025-06-18", "2025-03-26", "2024-11-05")
 	}
 	s := mcp.NewServer(&mcp.Implementation{Name: "volcengine-cli", Version: clientVersion}, opts)
+	if a := deps.authorizations; a != nil && deps.confirmClient == nil {
+		mcp.AddTool(s, a.Tool(), a.Request)
+	}
 	registrar := mcpServerRegistrar{sdkServer: s, client: deps.confirmClient, allowed: deps.allowed}
 	registerMCPTools(registrar, rootSupport, invoker, docs.New(docsUserAgent(os.LookupEnv)), deps.search, deps.scriptRunner, deps.requesterMetaKey, deps.feishuIdentityType)
 	return s

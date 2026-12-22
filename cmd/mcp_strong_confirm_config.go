@@ -1,11 +1,15 @@
 package cmd
 
 import (
+	"context"
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"strings"
 	"time"
 
+	"github.com/fzxbl/mcp-toolify/confirmclient"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/redis/go-redis/v9"
 	"github.com/spf13/pflag"
 	"github.com/volcengine/volcengine-cli/internal/safety"
@@ -245,8 +249,9 @@ func applyStrongConfirmConfig(flags *pflag.FlagSet, options *mcpCommandOptions, 
 // strongConfirmRuntime holds the components built when strong confirmation is
 // enabled.
 type strongConfirmRuntime struct {
-	confirmer mcpConfirmer
-	redis     *redis.Client
+	authorizations *confirmclient.Authorizations
+	confirmer      mcpConfirmer
+	redis          *redis.Client
 }
 
 func (r *strongConfirmRuntime) close() {
@@ -269,9 +274,45 @@ func newStrongConfirmRuntime(o mcpCommandOptions) (*strongConfirmRuntime, error)
 		fmt.Fprintln(os.Stderr, "WARNING: strong confirmation requester allowlist is empty; every call that needs confirmation will be rejected")
 	}
 	confirmer := &elicitationConfirmer{auditor: auditor, timeout: o.ConfirmTimeout, replica: replica, allowlist: allowlist, managed: o.confirmClient != nil}
-	if !o.UserDeviceLogin {
-		return &strongConfirmRuntime{confirmer: confirmer}, nil
+	rt := &strongConfirmRuntime{confirmer: confirmer}
+	if o.UserDeviceLogin || (!confirmer.managed && o.RedisAddr != "") {
+		rt.redis = redis.NewClient(&redis.Options{Addr: o.RedisAddr, Username: o.RedisUsername, Password: o.RedisPassword, DB: o.RedisDB, ContextTimeoutEnabled: true})
 	}
-	client := redis.NewClient(&redis.Options{Addr: o.RedisAddr, Username: o.RedisUsername, Password: o.RedisPassword, DB: o.RedisDB})
-	return &strongConfirmRuntime{confirmer: confirmer, redis: client}, nil
+	if !confirmer.managed {
+		// Switching requester identity sources or login mode requires new consent.
+		confirmer.authorizationScope = fmt.Sprintf("%x:%t:%q:%q:%q:", sha256.Sum256([]byte(o.StaticToken)),
+			o.UserDeviceLogin, o.Profile, o.RequesterMetaKey, o.FeishuIdentityType)
+		confirmer.authorizations = newMCPAuthorizations(o, confirmer, rt.redis)
+		rt.authorizations = confirmer.authorizations
+	}
+	return rt, nil
+}
+
+func newMCPAuthorizations(o mcpCommandOptions, c *elicitationConfirmer, db *redis.Client) *confirmclient.Authorizations {
+	a := &confirmclient.Authorizations{
+		Service: "火山引擎", Timeout: c.timeout,
+		Notice:    "call_api 涵盖所有可调用的火山引擎 API，包括不同地域、资源和写操作。设备登录仍需本人完成。",
+		KnownTool: func(name string) bool { return name == "call_api" },
+		Identify: func(ctx context.Context, meta mcp.Meta) (string, string) {
+			ctx, err := withMCPCaller(ctx, meta, o.RequesterMetaKey, o.FeishuIdentityType)
+			caller := mcpRequestMetadataFromContext(ctx)
+			if err != nil || caller.delegation != nil || caller.Credentials != nil || !validTrustedID(caller.Requester) || !c.requesterAllowed(caller.Requester) {
+				return "", ""
+			}
+			return c.authorizationScope + caller.Recipient, caller.Requester
+		},
+	}
+	if db != nil {
+		prefix := o.RedisKeyPrefix + "volcengine:authorization:" + o.FeishuAppID + ":"
+		a.Load = func(ctx context.Context, key string) ([]byte, error) {
+			return db.Get(ctx, prefix+key).Bytes()
+		}
+		a.Save = func(ctx context.Context, key string, data []byte, ttl time.Duration) error {
+			if ttl == 0 {
+				return db.Del(ctx, prefix+key).Err()
+			}
+			return db.Set(ctx, prefix+key, data, ttl).Err()
+		}
+	}
+	return a
 }
