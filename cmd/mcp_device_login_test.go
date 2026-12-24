@@ -267,6 +267,72 @@ func TestDeviceGrantLifetimes(t *testing.T) {
 	}
 }
 
+func deviceTestRefreshToken(until time.Time) string {
+	payload := fmt.Sprintf(`{"exp":%d}`, until.Unix())
+	return "eyJhbGciOiJSUzI1NiJ9." + base64.RawURLEncoding.EncodeToString([]byte(payload)) + ".test"
+}
+
+func TestDeviceGrantRefreshDeadline(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	access, _ := json.Marshal(STSCredentials{AccessKeyID: "ak", SecretAccessKey: "sk", SessionToken: "sts"})
+	resp := &ConsoleTokenResponse{AccessToken: string(access), ExpiresIn: 900}
+	var g deviceGrant
+	for _, tc := range []struct {
+		name  string
+		token string
+		want  time.Duration
+	}{
+		{"initial", deviceTestRefreshToken(now.Add(time.Hour)), time.Hour},
+		{"omitted", "", time.Hour},
+		{"shorter rotation", deviceTestRefreshToken(now.Add(time.Minute)), time.Minute},
+		{"longer rotation alone cannot renew", deviceTestRefreshToken(now.Add(48 * time.Hour)), time.Minute},
+	} {
+		resp.RefreshToken = tc.token
+		if err := g.setCredentials(resp, now); err != nil || !g.SessionExpires.Equal(now.Add(tc.want)) || g.Expires.After(g.SessionExpires) {
+			t.Fatalf("%s: session=%v STS=%v err=%v", tc.name, g.SessionExpires, g.Expires, err)
+		}
+	}
+	resp.RefreshToken = deviceTestRefreshToken(now.Add(-time.Minute))
+	if err := g.setCredentials(resp, now); err == nil {
+		t.Fatal("accepted an already expired refresh token")
+	}
+}
+
+func TestDeviceGrantExpiredRefreshInLegacyCache(t *testing.T) {
+	t.Setenv("VOLCENGINE_MCP_DEVICE_KEY", base64.StdEncoding.EncodeToString(make([]byte, 32)))
+	mr := miniredis.RunT(t)
+	var logins, refreshes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case consoleDeviceAuthorizationPath:
+			logins.Add(1)
+		case consoleTokenPath:
+			refreshes.Add(1)
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer server.Close()
+	d := deviceTestReplica(t, mr, server.URL, nil).deviceLogin
+	ctx := t.Context()
+	now := time.Now()
+	const key = "old-grant"
+	old := deviceGrant{LoginID: "old", STS: &STSCredentials{AccessKeyID: "old"},
+		Expires: now.Add(-6 * time.Hour), SessionExpires: now.Add(17 * time.Hour), MaxExpires: now.Add(4 * 24 * time.Hour),
+		RefreshToken: deviceTestRefreshToken(now.Add(-5 * time.Hour))}
+	mr.Set(key, "seed")
+	if _, err := d.saveGrant(ctx, key, "seed", &old); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.resolveKey(ctx, key, old.LoginID); err != errDeviceExpired || logins.Load() != 0 || refreshes.Load() != 0 {
+		t.Fatalf("expired approval must stop without switching login: %v", err)
+	}
+	if _, err := d.resolveKey(ctx, key, ""); err == nil || logins.Load() != 1 || refreshes.Load() != 0 || mr.Exists(key) {
+		t.Fatalf("expected fresh device authorization without refresh, got logins=%d refreshes=%d err=%v", logins.Load(), refreshes.Load(), err)
+	}
+}
+
 func TestRefreshAloneDoesNotExtendSession(t *testing.T) {
 	issued := time.Now()
 	access, _ := json.Marshal(STSCredentials{AccessKeyID: "ak", SecretAccessKey: "sk", SessionToken: "sts"})
@@ -812,18 +878,20 @@ func TestDeviceGrantSlidingUse(t *testing.T) {
 	}
 	ctx := t.Context()
 	now := time.Now()
+	refreshUntil := now.Add(2 * time.Hour).Truncate(time.Second)
 	for _, tc := range []struct {
-		name      string
-		cap, want time.Duration
+		name, token string
+		cap, want   time.Duration
 	}{
-		{"active", 40 * time.Hour, 24 * time.Hour},
-		{"at limit", 4 * time.Hour, 4 * time.Hour},
-		{"legacy", 0, time.Hour},
+		{"active", "new-token", 40 * time.Hour, 24 * time.Hour},
+		{"at limit", deviceTestRefreshToken(now.Add(48 * time.Hour)), 4 * time.Hour, 4 * time.Hour},
+		{"refresh expires first", deviceTestRefreshToken(refreshUntil), 40 * time.Hour, refreshUntil.Sub(now)},
+		{"legacy", "new-token", 0, time.Hour},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const key = "test"
 			g := deviceGrant{LoginID: "alice", cacheKey: key, SessionExpires: now.Add(time.Hour),
-				RefreshToken: "new-token", Expires: now.Add(10 * time.Minute), STS: &STSCredentials{AccessKeyID: "test"}}
+				RefreshToken: tc.token, Expires: now.Add(10 * time.Minute), STS: &STSCredentials{AccessKeyID: "test"}}
 			if tc.cap > 0 {
 				g.MaxExpires = now.Add(tc.cap)
 			}
@@ -840,7 +908,7 @@ func TestDeviceGrantSlidingUse(t *testing.T) {
 			g.RefreshToken = "old-token"
 			d.recordUse(ctx, &g)
 			_, got, err := d.readGrant(ctx, key)
-			if err != nil || got.RefreshToken != "new-token" || !got.Expires.Equal(g.Expires) || !got.MaxExpires.Equal(g.MaxExpires) ||
+			if err != nil || got.RefreshToken != tc.token || !got.Expires.Equal(g.Expires) || !got.MaxExpires.Equal(g.MaxExpires) ||
 				mr.TTL(key) < tc.want-time.Second || mr.TTL(key) > tc.want ||
 				got.SessionExpires.Sub(now) < tc.want || got.SessionExpires.Sub(now) > tc.want+time.Second {
 				t.Fatalf("unexpected renewal: ttl=%v err=%v", mr.TTL(key), err)

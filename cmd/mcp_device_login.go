@@ -49,6 +49,31 @@ const (
 	deviceRefreshAhead    = 30 * time.Second
 )
 
+// A refresh JWT's unverified exp can only shorten a session. Opaque tokens
+// keep the configured limits and are checked by the provider on refresh.
+func (g *deviceGrant) sessionDeadline(until time.Time) time.Time {
+	if !g.MaxExpires.IsZero() && g.MaxExpires.Before(until) {
+		until = g.MaxExpires
+	}
+	parts := strings.Split(g.RefreshToken, ".")
+	if len(parts) != 3 {
+		return until
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(parts[1], "="))
+	if err != nil {
+		return until
+	}
+	var claims struct {
+		Exp *int64 `json:"exp"`
+	}
+	if json.Unmarshal(payload, &claims) == nil && claims.Exp != nil {
+		if exp := time.Unix(*claims.Exp, 0); exp.Before(until) {
+			return exp
+		}
+	}
+	return until
+}
+
 // An omitted refresh_token keeps the previous one. A rotated token replaces it.
 // Refresh alone does not count as use. Only a successful API call can renew the session.
 func (g *deviceGrant) setCredentials(resp *ConsoleTokenResponse, issued time.Time) error {
@@ -59,6 +84,10 @@ func (g *deviceGrant) setCredentials(resp *ConsoleTokenResponse, issued time.Tim
 	if g.SessionExpires.IsZero() {
 		g.SessionExpires = issued.Add(deviceSessionLifetime)
 	}
+	if strings.TrimSpace(resp.RefreshToken) != "" {
+		g.RefreshToken = resp.RefreshToken
+	}
+	g.SessionExpires = g.sessionDeadline(g.SessionExpires)
 	g.Expires = g.SessionExpires
 	if resp.ExpiresIn < int(deviceSessionLifetime/time.Second) {
 		if until := issued.Add(time.Duration(resp.ExpiresIn) * time.Second); until.Before(g.Expires) {
@@ -67,9 +96,6 @@ func (g *deviceGrant) setCredentials(resp *ConsoleTokenResponse, issued time.Tim
 	}
 	if !issued.Before(g.Expires) || time.Until(g.Expires) < time.Millisecond {
 		return errors.New("expired device login credentials")
-	}
-	if strings.TrimSpace(resp.RefreshToken) != "" {
-		g.RefreshToken = resp.RefreshToken
 	}
 	if g.RefreshToken == "" {
 		g.SessionExpires = g.Expires
@@ -248,10 +274,7 @@ func (d *mcpDeviceLogin) recordUse(ctx context.Context, used *deviceGrant) {
 			g.MaxExpires.IsZero() || !time.Now().Before(g.SessionExpires) {
 			return
 		}
-		next := usedAt.Add(deviceSessionLifetime)
-		if next.After(g.MaxExpires) {
-			next = g.MaxExpires
-		}
+		next := g.sessionDeadline(usedAt.Add(deviceSessionLifetime))
 		if !next.After(g.SessionExpires) {
 			return
 		}
@@ -289,6 +312,11 @@ func (d *mcpDeviceLogin) readGrant(ctx context.Context, key string) (string, dev
 	}
 	if g.SessionExpires.IsZero() || g.RefreshToken == "" {
 		g.SessionExpires = g.Expires // legacy or STS-only grant
+	}
+	// Older replicas could renew a grant beyond the refresh token's lifetime.
+	g.SessionExpires = g.sessionDeadline(g.SessionExpires)
+	if g.Expires.After(g.SessionExpires) {
+		g.Expires = g.SessionExpires
 	}
 	return raw, g, nil
 }
