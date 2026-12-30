@@ -373,7 +373,7 @@ ve mcp --transport streamable-http
 
 设置 `VOLCENGINE_MCP_TOKEN` 即启用可信网关和 MCP 会话确认。调用方须支持表单。需要用户设备登录时使用 `ve mcp --transport streamable-http --user-device-login`，配置 Redis 和设备密钥。设备登录必须配置 Redis。
 
-用户明确要求自主执行时，可调用 `request_authorization`，传入 `{"scope":"tools","tools":[{"name":"call_api","purpose":"调整实例规格"}]}`。用户通过 MCP 表单选择 1 天、7 天或 1 个月。**授权覆盖所有允许调用的 API，包括跨地域、跨资源的写操作。** 用途说明不限制实际参数。用 `{"scope":"global"}` 授权当前服务的所有工具，用 `{"scope":"revoke"}` 撤销。每次更改都需本人确认，新授权会替换旧授权。
+仅当用户明确要求本服务限时免确认时，调用 `request_authorization` 并传入 `{"scope":"global"}`。**授权覆盖所有允许调用的 API，包括跨地域、跨资源的写操作。** 不支持针对某个 API 单独授权。用户选择 1h、6h、12h、24h、3d、7d 或自定义正整数小时，最长一个月。用 `{"scope":"revoke"}` 撤销。每次更改都需本人确认，新授权会替换旧授权。
 
 同一用户的会话和定时任务可复用授权。配置 `VOLCENGINE_MCP_REDIS_ADDR` 后各副本共享授权，未配置时仅在当前进程内有效。读取失败时恢复逐次确认。云登录、白名单和禁止规则仍然生效。受管 A2A 调用和携带单次请求凭证的调用不使用此授权。
 

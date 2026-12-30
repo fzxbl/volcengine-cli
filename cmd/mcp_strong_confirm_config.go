@@ -291,8 +291,7 @@ func newStrongConfirmRuntime(o mcpCommandOptions) (*strongConfirmRuntime, error)
 func newMCPAuthorizations(o mcpCommandOptions, c *elicitationConfirmer, db *redis.Client) *confirmclient.Authorizations {
 	a := &confirmclient.Authorizations{
 		Service: "火山引擎", Timeout: c.timeout,
-		Notice:    "call_api 涵盖所有可调用的火山引擎 API，包括不同地域、资源和写操作。设备登录仍需本人完成。",
-		KnownTool: func(name string) bool { return name == "call_api" },
+		Notice: "call_api 涵盖所有可调用的火山引擎 API，包括不同地域、资源和写操作。设备登录仍需本人完成。",
 		Identify: func(ctx context.Context, meta mcp.Meta) (string, string) {
 			ctx, err := withMCPCaller(ctx, meta, o.RequesterMetaKey, o.FeishuIdentityType)
 			caller := mcpRequestMetadataFromContext(ctx)
